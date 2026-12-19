@@ -73,7 +73,6 @@ log = logging.getLogger("TikTokHunter")
 # ================= BOT =================
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
-
 app = Flask(__name__)
 
 ACTIVE_GENERATIONS = set()
@@ -83,7 +82,7 @@ WEBHOOK_SETUP_LOCK = threading.Lock()
 WEBHOOK_CONFIGURED = False
 
 
-# ================= TELEGRAM RELIABLE SENDING =================
+# ================= TELEGRAM SENDING =================
 
 def send_message_with_retry(chat_id, text, **kwargs):
 
@@ -116,7 +115,11 @@ def send_message_with_retry(chat_id, text, **kwargs):
 
             error_code = getattr(exc, "error_code", None)
 
-            if error_code is not None and error_code != 429 and error_code < 500:
+            if (
+                error_code is not None
+                and error_code != 429
+                and error_code < 500
+            ):
                 raise
 
             last_error = exc
@@ -136,8 +139,7 @@ def send_message_with_retry(chat_id, text, **kwargs):
             time.sleep(delay)
 
     log.error(
-        "Telegram message delivery failed after %s attempts | error=%s",
-        max_retries,
+        "Telegram message delivery failed | error=%s",
         last_error
     )
 
@@ -285,28 +287,25 @@ def ensure_user(user_id):
         )
 
 
-# ================= IMPROVED GENERATOR =================
+# ================= USERNAME GENERATOR =================
 
 def generate_username(category, length):
 
     if length not in (3, 4):
         raise ValueError("Invalid username length")
 
-    # حروف فقط
     if category == "letters":
 
         return "".join(
             random.choices(LETTERS, k=length)
         )
 
-    # أرقام فقط
     if category == "digits":
 
         return "".join(
             random.choices(DIGITS, k=length)
         )
 
-    # حروف وأرقام بتركيبات متنوعة
     if category == "mixed":
 
         if length == 3:
@@ -346,7 +345,6 @@ def generate_username(category, length):
             for kind in pattern
         )
 
-    # حروف وأرقام مع نقطة أو شرطة سفلية
     if category == "symbols":
 
         chars = LETTERS + DIGITS
@@ -356,12 +354,11 @@ def generate_username(category, length):
             for _ in range(length)
         ]
 
-        # الرمز لا يكون في البداية أو النهاية
+        # لا نضع الرمز في البداية أو النهاية
         inner_positions = list(range(1, length - 1))
 
         symbol_count = 1
 
-        # في اليوزر الرباعي نسمح أحياناً برمزين
         if length == 4 and random.random() < 0.35:
             symbol_count = 2
 
@@ -371,7 +368,6 @@ def generate_username(category, length):
         )
 
         for position in positions:
-
             result[position] = random.choice(SYMBOLS)
 
         return "".join(result)
@@ -445,13 +441,15 @@ def check_tiktok_username(username):
 
     """
     taken:
-        uniqueId matches the requested username.
+        TikTok returned a profile whose uniqueId matches.
 
     candidate:
-        TikTok returned one of the known not-found status codes.
+        TikTok returned a known not-found status code.
 
     unknown:
-        Response was unclear or the request failed.
+        The response was unclear or the request failed.
+
+    candidate does not mean guaranteed availability.
     """
 
     url = (
@@ -642,6 +640,13 @@ def main_keyboard():
 
     kb.add(
         InlineKeyboardButton(
+            "🎯 صيد الثلاثي والرباعي معًا",
+            callback_data="length:both"
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
             "📊 إحصائياتي",
             callback_data="stats"
         ),
@@ -731,6 +736,7 @@ def start(message):
         "المميزات:\n"
         "• البحث عن يوزرات من 3 خانات.\n"
         "• البحث عن يوزرات من 4 خانات.\n"
+        "• البحث عن الطولين معًا.\n"
         "• حروف وأرقام وخليط ورموز.\n"
         "• فحص مبدئي لحالة الاسم.\n"
         "• حفظ النتائج التي تؤكدها بنفسك.\n"
@@ -753,11 +759,7 @@ def start(message):
 def length_callback(call):
 
     try:
-
-        length = int(
-            call.data.split(":")[1]
-        )
-
+        length = call.data.split(":")[1]
     except (IndexError, ValueError):
 
         bot.answer_callback_query(
@@ -767,7 +769,7 @@ def length_callback(call):
 
         return
 
-    if length not in (3, 4):
+    if length not in ("3", "4", "both"):
 
         bot.answer_callback_query(
             call.id,
@@ -778,9 +780,14 @@ def length_callback(call):
 
     bot.answer_callback_query(call.id)
 
+    if length == "both":
+        label = "الثلاثية والرباعية"
+    else:
+        label = f"{length} خانات"
+
     send_message_with_retry(
         call.message.chat.id,
-        f"اختر نوع اليوزرات ذات {length} خانات:",
+        f"اختر نوع اليوزرات ({label}):",
         reply_markup=category_keyboard(length)
     )
 
@@ -818,6 +825,8 @@ def update_candidate_status(candidate_id, status):
 
 def send_batch(chat_id, user_id, category, length):
 
+    both_lengths = length == "both"
+
     log.info(
         "Generation started | user_id=%s | category=%s | length=%s",
         user_id,
@@ -834,9 +843,24 @@ def send_batch(chat_id, user_id, category, length):
     unknown = 0
     attempts = 0
 
+    checked_lengths = {
+        3: 0,
+        4: 0
+    }
+
+    found_lengths = {
+        3: 0,
+        4: 0
+    }
+
+    if both_lengths:
+        length_text = "الثلاثية والرباعية"
+    else:
+        length_text = f"{length} خانات"
+
     send_message_with_retry(
         chat_id,
-        f"⏳ بدأ البحث عن يوزرات {length} خانات.\n"
+        f"⏳ بدأ البحث عن اليوزرات {length_text}.\n"
         "جاري التوليد والفحص المبدئي..."
     )
 
@@ -844,9 +868,14 @@ def send_batch(chat_id, user_id, category, length):
 
         attempts += 1
 
+        if both_lengths:
+            current_length = random.choice((3, 4))
+        else:
+            current_length = int(length)
+
         username = generate_username(
             category,
-            length
+            current_length
         )
 
         candidate_id = reserve_candidate(
@@ -868,13 +897,14 @@ def send_batch(chat_id, user_id, category, length):
             "Checking username | user_id=%s | username=%s | length=%s | attempt=%s",
             user_id,
             username,
-            length,
+            current_length,
             attempts
         )
 
         result = check_tiktok_username(username)
 
         checked += 1
+        checked_lengths[current_length] += 1
 
         log.info(
             "Check completed | username=%s | result=%s",
@@ -906,8 +936,10 @@ def send_batch(chat_id, user_id, category, length):
             )
 
             found.append(
-                (candidate_id, username)
+                (candidate_id, username, current_length)
             )
+
+            found_lengths[current_length] += 1
 
         else:
 
@@ -937,11 +969,12 @@ def send_batch(chat_id, user_id, category, length):
         send_message_with_retry(
             chat_id,
             "لم أعثر على أسماء مرشحة في هذه الدفعة.\n\n"
-            f"📏 طول اليوزر: {length}\n"
-            f"🔍 تمت محاولة: {attempts}\n"
+            f"📏 نوع البحث: {length_text}\n"
+            f"🔍 إجمالي المحاولات: {attempts}\n"
+            f"🔹 فحص ثلاثي: {checked_lengths[3]}\n"
+            f"🔸 فحص رباعي: {checked_lengths[4]}\n"
             f"❌ حسابات ظهرت في الفحص: {taken}\n"
             f"⚠️ تعذر التحقق منها: {unknown}\n\n"
-            "قد تكون الأسماء مستخدمة أو تعذر على TikTok إكمال الفحص.\n"
             "هذه النتيجة لا تثبت أن جميع الأسماء محجوزة.",
             reply_markup=main_keyboard()
         )
@@ -950,23 +983,25 @@ def send_batch(chat_id, user_id, category, length):
 
     send_message_with_retry(
         chat_id,
-        f"🔎 نتائج الفحص:\n\n"
-        f"📏 طول اليوزر: {length}\n"
-        f"🔍 تم فحص: {checked}\n"
-        f"❌ حسابات تم استبعادها: {taken}\n"
-        f"⚠️ تعذر فحصها: {unknown}\n"
-        f"✅ أسماء مرشحة: {len(found)}\n\n"
-        "هذه الأسماء لم يظهر لها حساب في الفحص المبدئي.\n"
-        "تأكد من إمكانية حجزها داخل TikTok:"
+        "🔎 انتهى البحث!\n\n"
+        f"📏 نوع البحث: {length_text}\n"
+        f"🔍 إجمالي ما تم فحصه: {checked}\n"
+        f"🔹 فحص ثلاثي: {checked_lengths[3]}\n"
+        f"🔸 فحص رباعي: {checked_lengths[4]}\n"
+        f"❌ حسابات ظهرت في الفحص: {taken}\n"
+        f"⚠️ تعذر التحقق منها: {unknown}\n"
+        f"🎯 أسماء مرشحة: {len(found)}\n\n"
+        "هذه أسماء مرشحة فقط، وليست مضمونة التوفر."
     )
 
-    for candidate_id, username in found:
+    for candidate_id, username, current_length in found:
 
         send_message_with_retry(
             chat_id,
-            f"@{username}\n\n"
+            f"🎯 @{username}\n\n"
+            f"📏 الطول: {current_length}\n"
             "الحالة: مرشح للفحص النهائي.\n"
-            "⚠️ لا يعني ذلك ضمان توفره.",
+            "⚠️ تأكد من توفره داخل TikTok.",
             reply_markup=candidate_keyboard(
                 candidate_id,
                 username
@@ -1052,21 +1087,13 @@ def generate_callback(call):
 
         return
 
-    try:
+    length = parts[1]
+    category = parts[2]
 
-        length = int(parts[1])
-        category = parts[2]
-
-    except (ValueError, IndexError):
-
-        bot.answer_callback_query(
-            call.id,
-            "اختيار غير صحيح"
-        )
-
-        return
-
-    if length not in (3, 4) or category not in CATEGORIES:
+    if (
+        length not in ("3", "4", "both")
+        or category not in CATEGORIES
+    ):
 
         bot.answer_callback_query(
             call.id,
@@ -1089,7 +1116,6 @@ def generate_callback(call):
 
         if user_id in ACTIVE_GENERATIONS:
             already_running = True
-
         else:
             ACTIVE_GENERATIONS.add(user_id)
             already_running = False
