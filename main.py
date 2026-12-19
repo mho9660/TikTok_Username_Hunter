@@ -31,11 +31,19 @@ MAX_ATTEMPTS = 100
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+)
+
 log = logging.getLogger("TikTokHunter")
 
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
+
+# منع تشغيل أكثر من عملية توليد للمستخدم نفسه.
+ACTIVE_GENERATIONS = set()
+ACTIVE_GENERATIONS_LOCK = threading.Lock()
 
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
 DIGITS = "0123456789"
@@ -58,6 +66,7 @@ REHYDRATION_RE = re.compile(
     r'<script[^>]+id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
     re.S
 )
+
 
 # ================= DATABASE =================
 
@@ -230,7 +239,7 @@ def check_tiktok_username(username):
     except HTTPError as exc:
 
         log.warning(
-            "TikTok HTTP error for %s: %s",
+            "TikTok HTTP error | username=%s | status=%s",
             username,
             exc.code
         )
@@ -239,13 +248,20 @@ def check_tiktok_username(username):
 
     except (URLError, TimeoutError, OSError, ValueError):
 
-        log.exception("TikTok request failed")
+        log.exception(
+            "TikTok request failed | username=%s",
+            username
+        )
 
         return "unknown"
 
     match = REHYDRATION_RE.search(page)
 
     if not match:
+        log.warning(
+            "TikTok page has no rehydration data | username=%s",
+            username
+        )
         return "unknown"
 
     try:
@@ -254,11 +270,19 @@ def check_tiktok_username(username):
 
     except (json.JSONDecodeError, TypeError):
 
+        log.exception(
+            "Could not parse TikTok response | username=%s",
+            username
+        )
         return "unknown"
 
     detail = find_user_detail(payload)
 
     if not isinstance(detail, dict):
+        log.warning(
+            "User detail not found | username=%s",
+            username
+        )
         return "unknown"
 
     user_info = detail.get("userInfo")
@@ -288,7 +312,6 @@ def check_tiktok_username(username):
     if status_code in (10202, 10221):
         return "candidate"
 
-    # الحالات غير المعروفة لا نصنفها متاحة.
     return "unknown"
 
 
@@ -369,17 +392,14 @@ def start(message):
     text = (
         "👋 أهلاً بك في TikTok Username Hunter\n\n"
         "🎯 مولّد يوزرات تيك توك رباعية مع فحص مبدئي.\n\n"
-
         "المميزات:\n"
         "• استبعاد الحسابات التي تظهر في الفحص.\n"
         "• عرض الأسماء المرشحة فقط.\n"
         "• توليد حروف وأرقام ورموز.\n"
         "• حفظ النتائج المؤكدة.\n"
         "• إحصائيات خاصة بك.\n\n"
-
         "⚠️ الفحص الخارجي لا يضمن توفر الاسم.\n"
         "التأكيد النهائي يكون من داخل تطبيق TikTok.\n\n"
-
         "اختر نوع اليوزر:"
     )
 
@@ -409,6 +429,12 @@ def update_candidate_status(candidate_id, status):
 
 def send_batch(chat_id, user_id, category):
 
+    log.info(
+        "Generation started | user_id=%s | category=%s",
+        user_id,
+        category
+    )
+
     ensure_user(user_id)
 
     found = []
@@ -436,11 +462,28 @@ def send_batch(chat_id, user_id, category):
         )
 
         if candidate_id is None:
+            log.info(
+                "Duplicate username skipped | username=%s",
+                username
+            )
             continue
+
+        log.info(
+            "Checking username | user_id=%s | username=%s | attempt=%s",
+            user_id,
+            username,
+            attempts
+        )
 
         result = check_tiktok_username(username)
 
         checked += 1
+
+        log.info(
+            "Check completed | username=%s | result=%s",
+            username,
+            result
+        )
 
         if result == "taken":
 
@@ -482,6 +525,17 @@ def send_batch(chat_id, user_id, category):
         if len(found) < BATCH_SIZE:
             time.sleep(CHECK_DELAY)
 
+    log.info(
+        "Generation checks finished | user_id=%s | checked=%s | "
+        "candidates=%s | taken=%s | unknown=%s | attempts=%s",
+        user_id,
+        checked,
+        len(found),
+        taken,
+        unknown,
+        attempts
+    )
+
     if not found:
 
         bot.send_message(
@@ -520,12 +574,69 @@ def send_batch(chat_id, user_id, category):
         )
 
 
+# ================= BACKGROUND GENERATION =================
+
+def generation_worker(chat_id, user_id, category):
+
+    log.info(
+        "Generation worker started | user_id=%s | category=%s",
+        user_id,
+        category
+    )
+
+    try:
+
+        send_batch(
+            chat_id,
+            user_id,
+            category
+        )
+
+    except Exception:
+
+        log.exception(
+            "Generation worker failed | user_id=%s | category=%s",
+            user_id,
+            category
+        )
+
+        try:
+            bot.send_message(
+                chat_id,
+                "حدث خطأ أثناء توليد اليوزرات وفحصها.\n"
+                "راجع المحاولة بعد قليل."
+            )
+
+        except Exception:
+            log.exception("Could not send generation error message")
+
+    finally:
+
+        with ACTIVE_GENERATIONS_LOCK:
+            ACTIVE_GENERATIONS.discard(user_id)
+
+        log.info(
+            "Generation worker finished | user_id=%s | category=%s",
+            user_id,
+            category
+        )
+
+
 @bot.callback_query_handler(
     func=lambda call: call.data.startswith("gen:")
 )
 def generate_callback(call):
 
     category = call.data.split(":")[1]
+
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+
+    log.info(
+        "Generation button pressed | user_id=%s | category=%s",
+        user_id,
+        category
+    )
 
     if category not in CATEGORIES:
 
@@ -536,16 +647,62 @@ def generate_callback(call):
 
         return
 
-    bot.answer_callback_query(
-        call.id,
-        "بدأ الفحص"
-    )
+    with ACTIVE_GENERATIONS_LOCK:
 
-    send_batch(
-        call.message.chat.id,
-        call.from_user.id,
-        category
-    )
+        if user_id in ACTIVE_GENERATIONS:
+            already_running = True
+        else:
+            ACTIVE_GENERATIONS.add(user_id)
+            already_running = False
+
+    if already_running:
+
+        bot.answer_callback_query(
+            call.id,
+            "لديك عملية فحص تعمل بالفعل"
+        )
+
+        return
+
+    try:
+
+        bot.answer_callback_query(
+            call.id,
+            "بدأ الفحص"
+        )
+
+        bot.send_message(
+            chat_id,
+            "⏳ بدأت عملية التوليد والفحص في الخلفية.\n"
+            "سيصلك الرد عند اكتمال النتائج، ويمكنك استخدام البوت أثناء الفحص."
+        )
+
+        worker = threading.Thread(
+            target=generation_worker,
+            args=(chat_id, user_id, category),
+            daemon=True,
+            name=f"generation-{user_id}"
+        )
+
+        worker.start()
+
+        log.info(
+            "Generation thread launched | user_id=%s | category=%s",
+            user_id,
+            category
+        )
+
+    except Exception:
+
+        with ACTIVE_GENERATIONS_LOCK:
+            ACTIVE_GENERATIONS.discard(user_id)
+
+        log.exception(
+            "Could not launch generation thread | user_id=%s",
+            user_id
+        )
+
+        raise
 
 
 # ================= SAVE RESULTS =================
@@ -785,6 +942,8 @@ init_db()
 
 def run_bot():
 
+    log.info("Telegram polling thread starting")
+
     while True:
 
         try:
@@ -806,5 +965,8 @@ def run_bot():
 
 threading.Thread(
     target=run_bot,
-    daemon=True
+    daemon=True,
+    name="telegram-polling"
 ).start()
+
+log.info("TikTok Username Hunter application initialized")
