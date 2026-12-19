@@ -6,6 +6,8 @@ import random
 import sqlite3
 import logging
 import threading
+import hashlib
+import hmac
 
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -15,13 +17,23 @@ from urllib.error import URLError, HTTPError
 import requests
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request, abort
 
 
 # ================= CONFIG =================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "hunter.db")
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+
+# Telegram requires a secret token for webhook validation.
+# Set WEBHOOK_SECRET in Render for a custom value. If omitted, derive one
+# from the bot token so it remains stable across restarts.
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+if not WEBHOOK_SECRET and BOT_TOKEN:
+    WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()
+
+WEBHOOK_PATH = "/telegram/webhook"
 
 CHECK_DELAY = max(2, float(os.getenv("CHECK_DELAY_SECONDS", "3")))
 CHECK_TIMEOUT = 12
@@ -32,6 +44,9 @@ MAX_ATTEMPTS = 100
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
 
+if not WEBHOOK_SECRET or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", WEBHOOK_SECRET):
+    raise RuntimeError("WEBHOOK_SECRET must contain only A-Z, a-z, 0-9, _ or -")
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,20 +55,19 @@ logging.basicConfig(
 
 log = logging.getLogger("TikTokHunter")
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 app = Flask(__name__)
 
 ACTIVE_GENERATIONS = set()
 ACTIVE_GENERATIONS_LOCK = threading.Lock()
+WEBHOOK_SETUP_LOCK = threading.Lock()
+WEBHOOK_CONFIGURED = False
 
 
 # ================= TELEGRAM RELIABLE SENDING =================
 
 def send_message_with_retry(chat_id, text, **kwargs):
-    """
-    إعادة محاولة إرسال رسائل Telegram عند حدوث انقطاع مؤقت.
-    لا تعيد المحاولة للأخطاء الدائمة مثل chat not found أو bot blocked.
-    """
+    """Retry temporary Telegram delivery failures."""
     max_retries = 4
     last_error = None
 
@@ -69,35 +83,75 @@ def send_message_with_retry(chat_id, text, **kwargs):
 
         except telebot.apihelper.ApiTelegramException as exc:
             error_code = getattr(exc, "error_code", None)
-
-            # أخطاء 429 و5xx مؤقتة غالباً، أما أخطاء 4xx الأخرى فدائمة.
             if error_code is not None and error_code != 429 and error_code < 500:
                 raise
-
             last_error = exc
 
         if attempt < max_retries - 1:
             delay = min(2 ** (attempt + 1), 8)
-
             log.warning(
                 "Telegram send failed | retry=%s/%s | wait=%ss | error=%s",
-                attempt + 1,
-                max_retries,
-                delay,
-                last_error
+                attempt + 1, max_retries, delay, last_error
             )
             time.sleep(delay)
 
     log.error(
         "Telegram message delivery failed after %s attempts | error=%s",
-        max_retries,
-        last_error
+        max_retries, last_error
     )
-
     if last_error:
         raise last_error
-
     raise RuntimeError("Telegram message delivery failed")
+
+
+# ================= WEBHOOK SETUP =================
+
+def configure_webhook():
+    """
+    Configure Telegram webhook once per application process.
+    No getUpdates/polling connection is started anywhere in this application.
+    """
+    global WEBHOOK_CONFIGURED
+
+    if not RENDER_EXTERNAL_URL:
+        log.warning(
+            "RENDER_EXTERNAL_URL is missing; webhook was not configured. "
+            "Set it to the public Render service URL."
+        )
+        return False
+
+    with WEBHOOK_SETUP_LOCK:
+        if WEBHOOK_CONFIGURED:
+            return True
+
+        webhook_url = RENDER_EXTERNAL_URL + WEBHOOK_PATH
+
+        for attempt in range(4):
+            try:
+                result = bot.set_webhook(
+                    url=webhook_url,
+                    secret_token=WEBHOOK_SECRET,
+                    drop_pending_updates=True,
+                    allowed_updates=["message", "callback_query"]
+                )
+
+                if result:
+                    WEBHOOK_CONFIGURED = True
+                    log.info("Telegram webhook configured | url=%s", webhook_url)
+                    return True
+
+                log.error("Telegram set_webhook returned False")
+
+            except Exception:
+                log.exception(
+                    "Telegram webhook setup failed | attempt=%s/4",
+                    attempt + 1
+                )
+
+            if attempt < 3:
+                time.sleep(min(2 ** (attempt + 1), 8))
+
+        return False
 
 
 # ================= USERNAME SETTINGS =================
@@ -184,11 +238,8 @@ def generate_username(category, length):
     if category == "symbols":
         chars = LETTERS + DIGITS
         result = [random.choice(chars) for _ in range(length)]
-
-        # النقطة أو الشرطة السفلية في الوسط فقط
         position = random.randint(1, length - 2)
         result[position] = random.choice(SYMBOLS)
-
         return "".join(result)
 
     raise ValueError("Invalid category")
@@ -245,20 +296,13 @@ def find_user_detail(data):
 
 def check_tiktok_username(username):
     """
-    taken:
-        uniqueId مطابق تماماً للاسم المطلوب.
-
-    candidate:
-        ظهرت حالة عدم العثور المعروفة في الاستجابة.
-        لا تعني ضمان توفر الاسم.
-
-    unknown:
-        تعذر الفحص أو كانت الاستجابة غير واضحة أو غير مطابقة.
+    taken: uniqueId matches the requested username.
+    candidate: TikTok returned one of the known not-found status codes.
+    unknown: response was unclear or the request failed.
     """
-
     url = "https://www.tiktok.com/@" + quote(username, safe="")
 
-    request = Request(
+    request_obj = Request(
         url,
         headers={
             "User-Agent": USER_AGENT,
@@ -268,64 +312,40 @@ def check_tiktok_username(username):
     )
 
     try:
-        with urlopen(request, timeout=CHECK_TIMEOUT) as response:
+        with urlopen(request_obj, timeout=CHECK_TIMEOUT) as response:
             http_status = response.status
-            page = response.read(4_000_000).decode(
-                "utf-8",
-                errors="replace"
-            )
+            page = response.read(4_000_000).decode("utf-8", errors="replace")
 
         log.info(
             "TikTok response received | username=%s | HTTP=%s | bytes=%s",
-            username,
-            http_status,
-            len(page)
+            username, http_status, len(page)
         )
 
     except HTTPError as exc:
-        log.warning(
-            "TikTok HTTP error | username=%s | status=%s",
-            username,
-            exc.code
-        )
+        log.warning("TikTok HTTP error | username=%s | status=%s", username, exc.code)
         return "unknown"
 
     except (URLError, TimeoutError, OSError, ValueError):
-        log.exception(
-            "TikTok request failed | username=%s",
-            username
-        )
+        log.exception("TikTok request failed | username=%s", username)
         return "unknown"
 
     match = REHYDRATION_RE.search(page)
-
     if not match:
-        log.warning(
-            "TikTok page has no rehydration data | username=%s",
-            username
-        )
+        log.warning("TikTok page has no rehydration data | username=%s", username)
         return "unknown"
 
     try:
         payload = json.loads(match.group(1))
     except (json.JSONDecodeError, TypeError):
-        log.exception(
-            "Could not parse TikTok response | username=%s",
-            username
-        )
+        log.exception("Could not parse TikTok response | username=%s", username)
         return "unknown"
 
     detail = find_user_detail(payload)
-
     if not isinstance(detail, dict):
-        log.warning(
-            "User detail not found | username=%s",
-            username
-        )
+        log.warning("User detail not found | username=%s", username)
         return "unknown"
 
     user_info = detail.get("userInfo")
-
     if isinstance(user_info, dict):
         user = user_info.get("user")
 
@@ -335,12 +355,9 @@ def check_tiktok_username(username):
 
             log.info(
                 "TikTok user data | username=%s | id_present=%s | uniqueId=%s",
-                username,
-                bool(user_id),
-                unique_id
+                username, bool(user_id), unique_id
             )
 
-            # لا يكفي وجود ID وحده. يجب مطابقة uniqueId مع المطلوب.
             if unique_id:
                 returned_username = str(unique_id).strip().lower()
                 requested_username = username.strip().lower()
@@ -350,8 +367,7 @@ def check_tiktok_username(username):
 
                 log.warning(
                     "TikTok username mismatch | requested=%s | returned=%s",
-                    username,
-                    unique_id
+                    username, unique_id
                 )
                 return "unknown"
 
@@ -359,24 +375,20 @@ def check_tiktok_username(username):
                 return "unknown"
 
     status_code = detail.get("statusCode")
-
     try:
         status_code = int(status_code)
     except (TypeError, ValueError):
         log.warning(
             "TikTok status code missing or invalid | username=%s | value=%s",
-            username,
-            status_code
+            username, status_code
         )
         return "unknown"
 
     log.info(
         "TikTok profile status | username=%s | statusCode=%s",
-        username,
-        status_code
+        username, status_code
     )
 
-    # حالة عدم العثور المعروفة، وليست ضماناً لإمكانية حجز الاسم.
     if status_code in (10202, 10221):
         return "candidate"
 
@@ -387,94 +399,43 @@ def check_tiktok_username(username):
 
 def main_keyboard():
     kb = InlineKeyboardMarkup(row_width=2)
-
     kb.add(
-        InlineKeyboardButton(
-            "🔹 يوزرات ثلاثية",
-            callback_data="length:3"
-        ),
-        InlineKeyboardButton(
-            "🔸 يوزرات رباعية",
-            callback_data="length:4"
-        )
+        InlineKeyboardButton("🔹 يوزرات ثلاثية", callback_data="length:3"),
+        InlineKeyboardButton("🔸 يوزرات رباعية", callback_data="length:4")
     )
-
     kb.add(
-        InlineKeyboardButton(
-            "📊 إحصائياتي",
-            callback_data="stats"
-        ),
-        InlineKeyboardButton(
-            "📁 نتائجي",
-            callback_data="saved"
-        )
+        InlineKeyboardButton("📊 إحصائياتي", callback_data="stats"),
+        InlineKeyboardButton("📁 نتائجي", callback_data="saved")
     )
-
     return kb
 
 
 def category_keyboard(length):
     kb = InlineKeyboardMarkup(row_width=2)
-
     kb.add(
-        InlineKeyboardButton(
-            "🔤 حروف فقط",
-            callback_data=f"gen:{length}:letters"
-        ),
-        InlineKeyboardButton(
-            "🔢 أرقام فقط",
-            callback_data=f"gen:{length}:digits"
-        )
+        InlineKeyboardButton("🔤 حروف فقط", callback_data=f"gen:{length}:letters"),
+        InlineKeyboardButton("🔢 أرقام فقط", callback_data=f"gen:{length}:digits")
     )
-
     kb.add(
-        InlineKeyboardButton(
-            "🔠 حروف وأرقام",
-            callback_data=f"gen:{length}:mixed"
-        ),
-        InlineKeyboardButton(
-            "✳️ مع نقطة أو _",
-            callback_data=f"gen:{length}:symbols"
-        )
+        InlineKeyboardButton("🔠 حروف وأرقام", callback_data=f"gen:{length}:mixed"),
+        InlineKeyboardButton("✳️ مع نقطة أو _", callback_data=f"gen:{length}:symbols")
     )
-
-    kb.add(
-        InlineKeyboardButton(
-            "🔙 رجوع",
-            callback_data="back:main"
-        )
-    )
-
+    kb.add(InlineKeyboardButton("🔙 رجوع", callback_data="back:main"))
     return kb
 
 
 def candidate_keyboard(candidate_id, username):
     kb = InlineKeyboardMarkup(row_width=2)
-
     url = "https://www.tiktok.com/@" + quote(username, safe="")
-
+    kb.add(InlineKeyboardButton("🔎 جرّبه في TikTok", url=url))
     kb.add(
-        InlineKeyboardButton(
-            "🔎 جرّبه في TikTok",
-            url=url
-        )
+        InlineKeyboardButton("✅ TikTok أكد أنه متاح", callback_data=f"available:{candidate_id}"),
+        InlineKeyboardButton("❌ غير متاح", callback_data=f"taken:{candidate_id}")
     )
-
-    kb.add(
-        InlineKeyboardButton(
-            "✅ TikTok أكد أنه متاح",
-            callback_data=f"available:{candidate_id}"
-        ),
-        InlineKeyboardButton(
-            "❌ غير متاح",
-            callback_data=f"taken:{candidate_id}"
-        )
-    )
-
     return kb
 
 
-# ================= BOT START =================
+# ================= BOT HANDLERS =================
 
 @bot.message_handler(commands=["start", "help"])
 def start(message):
@@ -492,19 +453,10 @@ def start(message):
         "التأكيد النهائي يكون من داخل تطبيق TikTok.\n\n"
         "اختر طول اليوزر:"
     )
-
-    send_message_with_retry(
-        message.chat.id,
-        text,
-        reply_markup=main_keyboard()
-    )
+    send_message_with_retry(message.chat.id, text, reply_markup=main_keyboard())
 
 
-# ================= LENGTH SELECTION =================
-
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("length:")
-)
+@bot.callback_query_handler(func=lambda call: call.data.startswith("length:"))
 def length_callback(call):
     try:
         length = int(call.data.split(":")[1])
@@ -517,7 +469,6 @@ def length_callback(call):
         return
 
     bot.answer_callback_query(call.id)
-
     send_message_with_retry(
         call.message.chat.id,
         f"اختر نوع اليوزرات ذات {length} خانات:",
@@ -525,12 +476,9 @@ def length_callback(call):
     )
 
 
-@bot.callback_query_handler(
-    func=lambda call: call.data == "back:main"
-)
+@bot.callback_query_handler(func=lambda call: call.data == "back:main")
 def back_main_callback(call):
     bot.answer_callback_query(call.id)
-
     send_message_with_retry(
         call.message.chat.id,
         "اختر طول اليوزر:",
@@ -546,30 +494,22 @@ def update_candidate_status(candidate_id, status):
             UPDATE candidates
             SET status = ?, checked_at = ?
             WHERE id = ?
-        """, (
-            status,
-            datetime.now(timezone.utc).isoformat(),
-            candidate_id
-        ))
+        """, (status, datetime.now(timezone.utc).isoformat(), candidate_id))
 
 
 def send_batch(chat_id, user_id, category, length):
     log.info(
         "Generation started | user_id=%s | category=%s | length=%s",
-        user_id,
-        category,
-        length
+        user_id, category, length
     )
 
     ensure_user(user_id)
-
     found = []
     checked = 0
     taken = 0
     unknown = 0
     attempts = 0
 
-    # إذا تعذر إرسال هذه الرسالة، لا يبدأ الفحص دون إبلاغ المستخدم.
     send_message_with_retry(
         chat_id,
         f"⏳ بدأ البحث عن يوزرات {length} خانات.\n"
@@ -578,51 +518,31 @@ def send_batch(chat_id, user_id, category, length):
 
     while len(found) < BATCH_SIZE and attempts < MAX_ATTEMPTS:
         attempts += 1
-
         username = generate_username(category, length)
-
-        candidate_id = reserve_candidate(
-            user_id,
-            category,
-            username
-        )
+        candidate_id = reserve_candidate(user_id, category, username)
 
         if candidate_id is None:
-            log.info(
-                "Duplicate username skipped | username=%s",
-                username
-            )
+            log.info("Duplicate username skipped | username=%s", username)
             continue
 
         log.info(
-            "Checking username | user_id=%s | username=%s | "
-            "length=%s | attempt=%s",
-            user_id,
-            username,
-            length,
-            attempts
+            "Checking username | user_id=%s | username=%s | length=%s | attempt=%s",
+            user_id, username, length, attempts
         )
 
         result = check_tiktok_username(username)
         checked += 1
 
-        log.info(
-            "Check completed | username=%s | result=%s",
-            username,
-            result
-        )
+        log.info("Check completed | username=%s | result=%s", username, result)
 
         if result == "taken":
             taken += 1
-
             update_candidate_status(candidate_id, "taken")
-
             with connect_db() as conn:
-                conn.execute("""
-                    UPDATE stats
-                    SET taken = taken + 1
-                    WHERE user_id = ?
-                """, (user_id,))
+                conn.execute(
+                    "UPDATE stats SET taken = taken + 1 WHERE user_id = ?",
+                    (user_id,)
+                )
 
         elif result == "candidate":
             update_candidate_status(candidate_id, "candidate")
@@ -636,19 +556,11 @@ def send_batch(chat_id, user_id, category, length):
             time.sleep(CHECK_DELAY)
 
     log.info(
-        "Generation checks finished | user_id=%s | "
-        "length=%s | checked=%s | candidates=%s | "
-        "taken=%s | unknown=%s | attempts=%s",
-        user_id,
-        length,
-        checked,
-        len(found),
-        taken,
-        unknown,
-        attempts
+        "Generation checks finished | user_id=%s | length=%s | checked=%s | "
+        "candidates=%s | taken=%s | unknown=%s | attempts=%s",
+        user_id, length, checked, len(found), taken, unknown, attempts
     )
 
-    # جميع حالات الفحص تم تحديثها وحفظها في قاعدة البيانات قبل إرسال التقرير.
     if not found:
         send_message_with_retry(
             chat_id,
@@ -657,8 +569,7 @@ def send_batch(chat_id, user_id, category, length):
             f"🔍 تمت محاولة: {attempts}\n"
             f"❌ حسابات ظهرت في الفحص: {taken}\n"
             f"⚠️ تعذر التحقق منها: {unknown}\n\n"
-            "قد تكون الأسماء مستخدمة أو تعذر على TikTok "
-            "إكمال الفحص.\n"
+            "قد تكون الأسماء مستخدمة أو تعذر على TikTok إكمال الفحص.\n"
             "هذه النتيجة لا تثبت أن جميع الأسماء محجوزة.",
             reply_markup=main_keyboard()
         )
@@ -682,10 +593,7 @@ def send_batch(chat_id, user_id, category, length):
             f"@{username}\n\n"
             "الحالة: مرشح للفحص النهائي.\n"
             "⚠️ لا يعني ذلك ضمان توفره.",
-            reply_markup=candidate_keyboard(
-                candidate_id,
-                username
-            )
+            reply_markup=candidate_keyboard(candidate_id, username)
         )
 
     send_message_with_retry(
@@ -699,61 +607,40 @@ def send_batch(chat_id, user_id, category, length):
 
 def generation_worker(chat_id, user_id, category, length):
     log.info(
-        "Generation worker started | user_id=%s | "
-        "category=%s | length=%s",
-        user_id,
-        category,
-        length
+        "Generation worker started | user_id=%s | category=%s | length=%s",
+        user_id, category, length
     )
 
     try:
-        send_batch(
-            chat_id,
-            user_id,
-            category,
-            length
-        )
+        send_batch(chat_id, user_id, category, length)
 
     except Exception:
         log.exception(
-            "Generation worker failed | user_id=%s | "
-            "category=%s | length=%s",
-            user_id,
-            category,
-            length
+            "Generation worker failed | user_id=%s | category=%s | length=%s",
+            user_id, category, length
         )
-
         try:
             send_message_with_retry(
                 chat_id,
                 "تعذر إكمال إرسال النتائج بعد عدة محاولات.\n"
                 "نتائج الفحص التي اكتمل حفظها موجودة في قاعدة البيانات."
             )
-
         except Exception:
-            log.exception(
-                "Could not send generation error message"
-            )
+            log.exception("Could not send generation error message")
 
     finally:
         with ACTIVE_GENERATIONS_LOCK:
             ACTIVE_GENERATIONS.discard(user_id)
 
         log.info(
-            "Generation worker finished | user_id=%s | "
-            "category=%s | length=%s",
-            user_id,
-            category,
-            length
+            "Generation worker finished | user_id=%s | category=%s | length=%s",
+            user_id, category, length
         )
 
 
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("gen:")
-)
+@bot.callback_query_handler(func=lambda call: call.data.startswith("gen:"))
 def generate_callback(call):
     parts = call.data.split(":")
-
     if len(parts) != 3:
         bot.answer_callback_query(call.id, "اختيار غير صحيح")
         return
@@ -773,11 +660,8 @@ def generate_callback(call):
     chat_id = call.message.chat.id
 
     log.info(
-        "Generation button pressed | user_id=%s | "
-        "category=%s | length=%s",
-        user_id,
-        category,
-        length
+        "Generation button pressed | user_id=%s | category=%s | length=%s",
+        user_id, category, length
     )
 
     with ACTIVE_GENERATIONS_LOCK:
@@ -788,15 +672,11 @@ def generate_callback(call):
             already_running = False
 
     if already_running:
-        bot.answer_callback_query(
-            call.id,
-            "لديك عملية فحص تعمل بالفعل"
-        )
+        bot.answer_callback_query(call.id, "لديك عملية فحص تعمل بالفعل")
         return
 
     try:
         bot.answer_callback_query(call.id, "بدأ الفحص")
-
         send_message_with_retry(
             chat_id,
             "⏳ بدأت عملية البحث والفحص في الخلفية.\n"
@@ -805,34 +685,21 @@ def generate_callback(call):
 
         worker = threading.Thread(
             target=generation_worker,
-            args=(
-                chat_id,
-                user_id,
-                category,
-                length
-            ),
+            args=(chat_id, user_id, category, length),
             daemon=True,
             name=f"generation-{user_id}"
         )
-
         worker.start()
 
         log.info(
-            "Generation thread launched | user_id=%s | "
-            "category=%s | length=%s",
-            user_id,
-            category,
-            length
+            "Generation thread launched | user_id=%s | category=%s | length=%s",
+            user_id, category, length
         )
 
     except Exception:
         with ACTIVE_GENERATIONS_LOCK:
             ACTIVE_GENERATIONS.discard(user_id)
-
-        log.exception(
-            "Could not launch generation thread | user_id=%s",
-            user_id
-        )
+        log.exception("Could not launch generation thread | user_id=%s", user_id)
         raise
 
 
@@ -852,46 +719,26 @@ def save_result(call, status):
         row = conn.execute("""
             SELECT *
             FROM candidates
-            WHERE id = ?
-            AND user_id = ?
-        """, (
-            candidate_id,
-            user_id
-        )).fetchone()
+            WHERE id = ? AND user_id = ?
+        """, (candidate_id, user_id)).fetchone()
 
         if not row:
             bot.answer_callback_query(call.id, "النتيجة غير موجودة")
             return
 
-        if row["status"] not in (
-            "candidate",
-            "unknown",
-            "checking"
-        ):
-            bot.answer_callback_query(
-                call.id,
-                "تم تسجيل النتيجة سابقاً"
-            )
+        if row["status"] not in ("candidate", "unknown", "checking"):
+            bot.answer_callback_query(call.id, "تم تسجيل النتيجة سابقاً")
             return
 
         conn.execute("""
             UPDATE candidates
             SET status = ?, checked_at = ?
             WHERE id = ?
-        """, (
-            status,
-            datetime.now(timezone.utc).isoformat(),
-            candidate_id
-        ))
+        """, (status, datetime.now(timezone.utc).isoformat(), candidate_id))
 
         column = "available" if status == "available" else "taken"
-
         conn.execute(
-            f"""
-            UPDATE stats
-            SET {column} = {column} + 1
-            WHERE user_id = ?
-            """,
+            f"UPDATE stats SET {column} = {column} + 1 WHERE user_id = ?",
             (user_id,)
         )
 
@@ -900,8 +747,7 @@ def save_result(call, status):
     if status == "available":
         send_message_with_retry(
             call.message.chat.id,
-            f"🎉 تم حفظ @{row['username']} "
-            "ضمن الأسماء التي أكدت قبولها داخل TikTok."
+            f"🎉 تم حفظ @{row['username']} ضمن الأسماء التي أكدت قبولها داخل TikTok."
         )
     else:
         send_message_with_retry(
@@ -910,16 +756,12 @@ def save_result(call, status):
         )
 
 
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("available:")
-)
+@bot.callback_query_handler(func=lambda call: call.data.startswith("available:"))
 def available_callback(call):
     save_result(call, "available")
 
 
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("taken:")
-)
+@bot.callback_query_handler(func=lambda call: call.data.startswith("taken:"))
 def taken_callback(call):
     save_result(call, "taken")
 
@@ -930,11 +772,10 @@ def show_stats(chat_id, user_id):
     ensure_user(user_id)
 
     with connect_db() as conn:
-        row = conn.execute("""
-            SELECT *
-            FROM stats
-            WHERE user_id = ?
-        """, (user_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM stats WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
 
     text = (
         "📊 إحصائياتك\n\n"
@@ -942,31 +783,18 @@ def show_stats(chat_id, user_id):
         f"✅ أكد TikTok قبولها: {row['available']}\n"
         f"❌ أسماء ظهرت كمستخدمة: {row['taken']}"
     )
-
-    send_message_with_retry(
-        chat_id,
-        text,
-        reply_markup=main_keyboard()
-    )
+    send_message_with_retry(chat_id, text, reply_markup=main_keyboard())
 
 
-@bot.callback_query_handler(
-    func=lambda call: call.data == "stats"
-)
+@bot.callback_query_handler(func=lambda call: call.data == "stats")
 def stats_callback(call):
     bot.answer_callback_query(call.id)
-
-    show_stats(
-        call.message.chat.id,
-        call.from_user.id
-    )
+    show_stats(call.message.chat.id, call.from_user.id)
 
 
 # ================= SAVED RESULTS =================
 
-@bot.callback_query_handler(
-    func=lambda call: call.data == "saved"
-)
+@bot.callback_query_handler(func=lambda call: call.data == "saved")
 def saved_callback(call):
     with connect_db() as conn:
         rows = conn.execute("""
@@ -976,13 +804,10 @@ def saved_callback(call):
             AND status IN ('available', 'taken')
             ORDER BY checked_at DESC
             LIMIT 20
-        """, (
-            call.from_user.id,
-        )).fetchall()
+        """, (call.from_user.id,)).fetchall()
 
     if not rows:
         bot.answer_callback_query(call.id)
-
         send_message_with_retry(
             call.message.chat.id,
             "لا توجد نتائج مؤكدة محفوظة حتى الآن.",
@@ -991,17 +816,11 @@ def saved_callback(call):
         return
 
     lines = ["📁 آخر نتائجك المؤكدة:"]
-
     for row in rows:
-        if row["status"] == "available":
-            label = "أكد TikTok قبولها"
-        else:
-            label = "غير متاح"
-
+        label = "أكد TikTok قبولها" if row["status"] == "available" else "غير متاح"
         lines.append(f"@{row['username']} — {label}")
 
     bot.answer_callback_query(call.id)
-
     send_message_with_retry(
         call.message.chat.id,
         "\n".join(lines),
@@ -1009,48 +828,57 @@ def saved_callback(call):
     )
 
 
-# ================= WEB SERVER =================
+# ================= FLASK WEBHOOK =================
 
-@app.route("/")
+@app.route("/", methods=["GET"])
 def home():
     return jsonify({
         "status": "online",
-        "service": "TikTok Username Hunter"
+        "service": "TikTok Username Hunter",
+        "telegram": "webhook"
     })
 
 
-@app.route("/health")
+@app.route("/health", methods=["GET"])
 def health():
     return jsonify({
-        "status": "healthy"
+        "status": "healthy",
+        "webhook_configured": WEBHOOK_CONFIGURED
     })
 
 
-# ================= START =================
+@app.route(WEBHOOK_PATH, methods=["POST"])
+def telegram_webhook():
+    supplied_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token", ""
+    )
+
+    if not supplied_secret or not hmac.compare_digest(
+        supplied_secret, WEBHOOK_SECRET
+    ):
+        abort(403)
+
+    if not request.is_json:
+        abort(400)
+
+    try:
+        update = telebot.types.Update.de_json(request.get_json())
+        bot.process_new_updates([update])
+    except Exception:
+        log.exception("Failed to process incoming Telegram webhook update")
+        # Return 200 to avoid endless retries for a malformed/failed update.
+        # The detailed failure remains in Render logs.
+        return jsonify({"ok": True}), 200
+
+    return jsonify({"ok": True}), 200
+
+
+# ================= STARTUP =================
 
 init_db()
 
+# Configure the webhook during process startup. Gunicorn imports this module
+# once per worker; Render's default command starts one worker.
+configure_webhook()
 
-def run_bot():
-    log.info("Telegram polling thread starting")
-
-    while True:
-        try:
-            bot.infinity_polling(
-                skip_pending=True,
-                timeout=30,
-                long_polling_timeout=30
-            )
-
-        except Exception:
-            log.exception("Telegram polling error")
-            time.sleep(5)
-
-
-threading.Thread(
-    target=run_bot,
-    daemon=True,
-    name="telegram-polling"
-).start()
-
-log.info("TikTok Username Hunter application initialized")
+log.info("TikTok Username Hunter application initialized in webhook mode")
