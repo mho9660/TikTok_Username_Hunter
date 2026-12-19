@@ -1,20 +1,32 @@
 
 import os
+import re
+import json
+import time
 import random
 import sqlite3
 import logging
 import threading
+
 from datetime import datetime, timezone
 from urllib.parse import quote
+from urllib.request import Request, urlopen
+from urllib.error import URLError, HTTPError
 
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from flask import Flask, jsonify
 
+
 # ================= CONFIG =================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "hunter.db")
+
+CHECK_DELAY = max(2, float(os.getenv("CHECK_DELAY_SECONDS", "3")))
+CHECK_TIMEOUT = 12
+BATCH_SIZE = 8
+MAX_ATTEMPTS = 100
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
@@ -36,6 +48,17 @@ CATEGORIES = {
     "symbols": "مع نقطة أو شرطة سفلية",
 }
 
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Safari/537.36"
+)
+
+REHYDRATION_RE = re.compile(
+    r'<script[^>]+id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
+    re.S
+)
+
 # ================= DATABASE =================
 
 def connect_db():
@@ -46,6 +69,7 @@ def connect_db():
 
 def init_db():
     with connect_db() as conn:
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS candidates (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,6 +103,7 @@ def ensure_user(user_id):
 # ================= GENERATOR =================
 
 def generate_username(category):
+
     if category == "letters":
         return "".join(random.choices(LETTERS, k=4))
 
@@ -86,100 +111,249 @@ def generate_username(category):
         return "".join(random.choices(DIGITS, k=4))
 
     if category == "mixed":
+
         chars = LETTERS + DIGITS
+
         result = [
             random.choice(LETTERS),
             random.choice(DIGITS),
             random.choice(chars),
             random.choice(chars),
         ]
+
         random.shuffle(result)
+
         return "".join(result)
 
     if category == "symbols":
+
         chars = LETTERS + DIGITS
+
         result = [random.choice(chars) for _ in range(4)]
+
         result[random.choice([1, 2])] = random.choice(SYMBOLS)
+
         return "".join(result)
 
     raise ValueError("Invalid category")
 
 
-def generate_batch(user_id, category, count=8):
-    ensure_user(user_id)
-    results = []
-    attempts = 0
+def reserve_candidate(user_id, category, username):
 
     with connect_db() as conn:
-        while len(results) < count and attempts < 300:
-            attempts += 1
-            username = generate_username(category)
 
-            try:
-                cur = conn.execute("""
-                    INSERT INTO candidates
-                    (username, category, user_id, created_at)
-                    VALUES (?, ?, ?, ?)
-                """, (
-                    username,
-                    category,
-                    user_id,
-                    datetime.now(timezone.utc).isoformat()
-                ))
+        try:
 
-                results.append((cur.lastrowid, username))
+            cur = conn.execute("""
+                INSERT INTO candidates
+                (username, category, status, user_id, created_at)
+                VALUES (?, ?, 'checking', ?, ?)
+            """, (
+                username,
+                category,
+                user_id,
+                datetime.now(timezone.utc).isoformat()
+            ))
 
-            except sqlite3.IntegrityError:
-                continue
+            conn.execute("""
+                UPDATE stats
+                SET generated = generated + 1
+                WHERE user_id = ?
+            """, (user_id,))
 
-        conn.execute("""
-            UPDATE stats
-            SET generated = generated + ?
-            WHERE user_id = ?
-        """, (len(results), user_id))
+            return cur.lastrowid
 
-    return results
+        except sqlite3.IntegrityError:
+            return None
+
+
+# ================= TIKTOK CHECKER =================
+
+def find_user_detail(data):
+
+    if isinstance(data, dict):
+
+        if isinstance(data.get("userInfo"), dict):
+            return data
+
+        for value in data.values():
+
+            found = find_user_detail(value)
+
+            if found is not None:
+                return found
+
+    elif isinstance(data, list):
+
+        for value in data:
+
+            found = find_user_detail(value)
+
+            if found is not None:
+                return found
+
+    return None
+
+
+def check_tiktok_username(username):
+    """
+    taken:
+        الحساب ظهر في بيانات TikTok.
+
+    candidate:
+        TikTok أعاد حالة عدم العثور على الحساب.
+        يحتاج تأكيداً داخل التطبيق.
+
+    unknown:
+        تعذر الفحص أو كانت النتيجة غير واضحة.
+    """
+
+    url = "https://www.tiktok.com/@" + quote(username, safe="")
+
+    request = Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+    )
+
+    try:
+
+        with urlopen(request, timeout=CHECK_TIMEOUT) as response:
+            page = response.read(4_000_000).decode(
+                "utf-8",
+                errors="replace"
+            )
+
+    except HTTPError as exc:
+
+        log.warning(
+            "TikTok HTTP error for %s: %s",
+            username,
+            exc.code
+        )
+
+        return "unknown"
+
+    except (URLError, TimeoutError, OSError, ValueError):
+
+        log.exception("TikTok request failed")
+
+        return "unknown"
+
+    match = REHYDRATION_RE.search(page)
+
+    if not match:
+        return "unknown"
+
+    try:
+
+        payload = json.loads(match.group(1))
+
+    except (json.JSONDecodeError, TypeError):
+
+        return "unknown"
+
+    detail = find_user_detail(payload)
+
+    if not isinstance(detail, dict):
+        return "unknown"
+
+    user_info = detail.get("userInfo")
+
+    if isinstance(user_info, dict):
+
+        user = user_info.get("user")
+
+        if isinstance(user, dict):
+
+            if (
+                user.get("id")
+                or user.get("uid")
+                or user.get("uniqueId")
+            ):
+                return "taken"
+
+    status_code = detail.get("statusCode")
+
+    try:
+        status_code = int(status_code)
+    except (TypeError, ValueError):
+        return "unknown"
+
+    # حالات عدم العثور على الملف الشخصي.
+    # لا تعني ضمان إمكانية حجز الاسم.
+    if status_code in (10202, 10221):
+        return "candidate"
+
+    # الحالات غير المعروفة لا نصنفها متاحة.
+    return "unknown"
 
 
 # ================= KEYBOARDS =================
 
 def main_keyboard():
+
     kb = InlineKeyboardMarkup(row_width=2)
 
     kb.add(
-        InlineKeyboardButton("🔤 حروف فقط", callback_data="gen:letters"),
-        InlineKeyboardButton("🔢 أرقام فقط", callback_data="gen:digits")
+        InlineKeyboardButton(
+            "🔤 حروف فقط",
+            callback_data="gen:letters"
+        ),
+        InlineKeyboardButton(
+            "🔢 أرقام فقط",
+            callback_data="gen:digits"
+        )
     )
 
     kb.add(
-        InlineKeyboardButton("🔠 حروف وأرقام", callback_data="gen:mixed"),
-        InlineKeyboardButton("✳️ نقطة أو _", callback_data="gen:symbols")
+        InlineKeyboardButton(
+            "🔠 حروف وأرقام",
+            callback_data="gen:mixed"
+        ),
+        InlineKeyboardButton(
+            "✳️ نقطة أو _",
+            callback_data="gen:symbols"
+        )
     )
 
     kb.add(
-        InlineKeyboardButton("📊 إحصائياتي", callback_data="stats"),
-        InlineKeyboardButton("📁 نتائجي", callback_data="saved")
+        InlineKeyboardButton(
+            "📊 إحصائياتي",
+            callback_data="stats"
+        ),
+        InlineKeyboardButton(
+            "📁 نتائجي",
+            callback_data="saved"
+        )
     )
 
     return kb
 
 
 def candidate_keyboard(candidate_id, username):
+
     kb = InlineKeyboardMarkup(row_width=2)
 
     url = "https://www.tiktok.com/@" + quote(username, safe="")
 
     kb.add(
-        InlineKeyboardButton("🔎 فتح في TikTok", url=url)
+        InlineKeyboardButton(
+            "🔎 جرّبه في TikTok",
+            url=url
+        )
     )
 
     kb.add(
         InlineKeyboardButton(
-            "✅ تأكدت أنه متاح",
+            "✅ TikTok أكد أنه متاح",
             callback_data=f"available:{candidate_id}"
         ),
         InlineKeyboardButton(
-            "❌ مستخدم",
+            "❌ غير متاح",
             callback_data=f"taken:{candidate_id}"
         )
     )
@@ -187,20 +361,25 @@ def candidate_keyboard(candidate_id, username):
     return kb
 
 
-# ================= BOT =================
+# ================= BOT START =================
 
 @bot.message_handler(commands=["start", "help"])
 def start(message):
+
     text = (
         "👋 أهلاً بك في TikTok Username Hunter\n\n"
-        "🎯 مولّد يوزرات تيك توك رباعية.\n\n"
+        "🎯 مولّد يوزرات تيك توك رباعية مع فحص مبدئي.\n\n"
+
         "المميزات:\n"
-        "• توليد حروف وأرقام.\n"
-        "• توليد حروف فقط.\n"
-        "• توليد أرقام فقط.\n"
-        "• توليد أسماء تحتوي على نقطة أو _.\n"
-        "• حفظ نتائج التحقق.\n"
+        "• استبعاد الحسابات التي تظهر في الفحص.\n"
+        "• عرض الأسماء المرشحة فقط.\n"
+        "• توليد حروف وأرقام ورموز.\n"
+        "• حفظ النتائج المؤكدة.\n"
         "• إحصائيات خاصة بك.\n\n"
+
+        "⚠️ الفحص الخارجي لا يضمن توفر الاسم.\n"
+        "التأكيد النهائي يكون من داخل تطبيق TikTok.\n\n"
+
         "اختر نوع اليوزر:"
     )
 
@@ -211,24 +390,129 @@ def start(message):
     )
 
 
-def send_batch(chat_id, user_id, category):
-    results = generate_batch(user_id, category)
+# ================= GENERATION AND CHECKING =================
 
-    if not results:
-        bot.send_message(chat_id, "لم أتمكن من إنشاء مرشحين جدد.")
+def update_candidate_status(candidate_id, status):
+
+    with connect_db() as conn:
+
+        conn.execute("""
+            UPDATE candidates
+            SET status = ?, checked_at = ?
+            WHERE id = ?
+        """, (
+            status,
+            datetime.now(timezone.utc).isoformat(),
+            candidate_id
+        ))
+
+
+def send_batch(chat_id, user_id, category):
+
+    ensure_user(user_id)
+
+    found = []
+    checked = 0
+    taken = 0
+    unknown = 0
+    attempts = 0
+
+    bot.send_message(
+        chat_id,
+        "⏳ جاري توليد اليوزرات وفحصها مبدئياً...\n"
+        "قد يستغرق ذلك بعض الوقت."
+    )
+
+    while len(found) < BATCH_SIZE and attempts < MAX_ATTEMPTS:
+
+        attempts += 1
+
+        username = generate_username(category)
+
+        candidate_id = reserve_candidate(
+            user_id,
+            category,
+            username
+        )
+
+        if candidate_id is None:
+            continue
+
+        result = check_tiktok_username(username)
+
+        checked += 1
+
+        if result == "taken":
+
+            taken += 1
+
+            update_candidate_status(
+                candidate_id,
+                "taken"
+            )
+
+            with connect_db() as conn:
+
+                conn.execute("""
+                    UPDATE stats
+                    SET taken = taken + 1
+                    WHERE user_id = ?
+                """, (user_id,))
+
+        elif result == "candidate":
+
+            update_candidate_status(
+                candidate_id,
+                "candidate"
+            )
+
+            found.append(
+                (candidate_id, username)
+            )
+
+        else:
+
+            unknown += 1
+
+            update_candidate_status(
+                candidate_id,
+                "unknown"
+            )
+
+        if len(found) < BATCH_SIZE:
+            time.sleep(CHECK_DELAY)
+
+    if not found:
+
+        bot.send_message(
+            chat_id,
+            "لم أعثر على أسماء مرشحة في هذه الدفعة.\n\n"
+            "قد تكون الأسماء مستخدمة أو تعذر على TikTok "
+            "إكمال الفحص.\n"
+            "جرّب دفعة أخرى لاحقاً.",
+            reply_markup=main_keyboard()
+        )
+
         return
 
     bot.send_message(
         chat_id,
-        f"🎯 تم إنشاء {len(results)} يوزرات رباعية.\n"
-        "افتح كل يوزر للتحقق منه."
+        f"🔎 نتائج الفحص:\n\n"
+        f"🔍 تم فحص: {checked}\n"
+        f"❌ حسابات تم استبعادها: {taken}\n"
+        f"⚠️ تعذر فحصها: {unknown}\n"
+        f"✅ أسماء مرشحة: {len(found)}\n\n"
+        "هذه الأسماء لم يظهر لها حساب في الفحص المبدئي.\n"
+        "تأكد من إمكانية حجزها داخل TikTok:"
     )
 
-    for candidate_id, username in results:
+    for candidate_id, username in found:
+
         bot.send_message(
             chat_id,
-            f"@{username}\n"
-            "الحالة: لم يتم التحقق من التوفر",
+            f"@{username}\n\n"
+            "الحالة: مرشح للفحص النهائي.\n"
+            "⚠️ لم يظهر له حساب عام، لكن هذا لا يضمن توفره.",
             reply_markup=candidate_keyboard(
                 candidate_id,
                 username
@@ -240,13 +524,23 @@ def send_batch(chat_id, user_id, category):
     func=lambda call: call.data.startswith("gen:")
 )
 def generate_callback(call):
+
     category = call.data.split(":")[1]
 
     if category not in CATEGORIES:
-        bot.answer_callback_query(call.id, "اختيار غير صحيح")
+
+        bot.answer_callback_query(
+            call.id,
+            "اختيار غير صحيح"
+        )
+
         return
 
-    bot.answer_callback_query(call.id, "جاري التوليد...")
+    bot.answer_callback_query(
+        call.id,
+        "بدأ الفحص"
+    )
+
     send_batch(
         call.message.chat.id,
         call.from_user.id,
@@ -254,35 +548,69 @@ def generate_callback(call):
     )
 
 
-# ================= RESULTS =================
+# ================= SAVE RESULTS =================
 
 def save_result(call, status):
-    candidate_id = int(call.data.split(":")[1])
+
+    try:
+
+        candidate_id = int(
+            call.data.split(":")[1]
+        )
+
+    except (IndexError, ValueError):
+
+        bot.answer_callback_query(
+            call.id,
+            "طلب غير صالح"
+        )
+
+        return
+
     user_id = call.from_user.id
 
     ensure_user(user_id)
 
     with connect_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM candidates WHERE id = ?",
-            (candidate_id,)
-        ).fetchone()
+
+        row = conn.execute("""
+            SELECT *
+            FROM candidates
+            WHERE id = ?
+            AND user_id = ?
+        """, (
+            candidate_id,
+            user_id
+        )).fetchone()
 
         if not row:
-            bot.answer_callback_query(call.id, "النتيجة غير موجودة")
+
+            bot.answer_callback_query(
+                call.id,
+                "النتيجة غير موجودة"
+            )
+
             return
 
-        if row["status"] != "generated":
-            bot.answer_callback_query(call.id, "تم تسجيل النتيجة سابقاً")
+        if row["status"] not in (
+            "candidate",
+            "unknown",
+            "checking"
+        ):
+
+            bot.answer_callback_query(
+                call.id,
+                "تم تسجيل النتيجة سابقاً"
+            )
+
             return
 
         conn.execute("""
             UPDATE candidates
-            SET status = ?, user_id = ?, checked_at = ?
+            SET status = ?, checked_at = ?
             WHERE id = ?
         """, (
             status,
-            user_id,
             datetime.now(timezone.utc).isoformat(),
             candidate_id
         ))
@@ -294,15 +622,33 @@ def save_result(call, status):
         )
 
         conn.execute(
-            f"UPDATE stats SET {column} = {column} + 1 WHERE user_id = ?",
+            f"""
+            UPDATE stats
+            SET {column} = {column} + 1
+            WHERE user_id = ?
+            """,
             (user_id,)
         )
 
-    bot.answer_callback_query(call.id, "تم حفظ النتيجة")
-    bot.send_message(
-        call.message.chat.id,
-        f"تم حفظ @{row['username']} بنجاح."
+    bot.answer_callback_query(
+        call.id,
+        "تم حفظ تأكيدك"
     )
+
+    if status == "available":
+
+        bot.send_message(
+            call.message.chat.id,
+            f"🎉 تم حفظ @{row['username']} "
+            "ضمن الأسماء التي أكد تطبيق TikTok قبولها."
+        )
+
+    else:
+
+        bot.send_message(
+            call.message.chat.id,
+            f"تم حفظ @{row['username']} على أنه غير متاح."
+        )
 
 
 @bot.callback_query_handler(
@@ -322,19 +668,22 @@ def taken_callback(call):
 # ================= STATISTICS =================
 
 def show_stats(chat_id, user_id):
+
     ensure_user(user_id)
 
     with connect_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM stats WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
+
+        row = conn.execute("""
+            SELECT *
+            FROM stats
+            WHERE user_id = ?
+        """, (user_id,)).fetchone()
 
     text = (
         "📊 إحصائياتك\n\n"
-        f"🎲 إجمالي المولد: {row['generated']}\n"
-        f"✅ تأكدت من توفرها: {row['available']}\n"
-        f"❌ تأكدت أنها مستخدمة: {row['taken']}"
+        f"🎲 إجمالي الأسماء المفحوصة: {row['generated']}\n"
+        f"✅ أكد TikTok قبولها: {row['available']}\n"
+        f"❌ أسماء غير متاحة: {row['taken']}"
     )
 
     bot.send_message(
@@ -348,15 +697,24 @@ def show_stats(chat_id, user_id):
     func=lambda call: call.data == "stats"
 )
 def stats_callback(call):
-    bot.answer_callback_query(call.id)
-    show_stats(call.message.chat.id, call.from_user.id)
 
+    bot.answer_callback_query(call.id)
+
+    show_stats(
+        call.message.chat.id,
+        call.from_user.id
+    )
+
+
+# ================= SAVED RESULTS =================
 
 @bot.callback_query_handler(
     func=lambda call: call.data == "saved"
 )
 def saved_callback(call):
+
     with connect_db() as conn:
+
         rows = conn.execute("""
             SELECT username, status
             FROM candidates
@@ -364,23 +722,36 @@ def saved_callback(call):
             AND status IN ('available', 'taken')
             ORDER BY checked_at DESC
             LIMIT 20
-        """, (call.from_user.id,)).fetchall()
+        """, (
+            call.from_user.id,
+        )).fetchall()
 
     if not rows:
+
         bot.answer_callback_query(call.id)
+
         bot.send_message(
             call.message.chat.id,
-            "لا توجد نتائج محفوظة حتى الآن."
+            "لا توجد نتائج مؤكدة محفوظة حتى الآن."
         )
+
         return
 
-    lines = ["📁 آخر نتائجك:"]
+    lines = ["📁 آخر نتائجك المؤكدة:"]
 
     for row in rows:
-        label = "متاح حسب تحققك" if row["status"] == "available" else "مستخدم"
-        lines.append(f"@{row['username']} — {label}")
+
+        if row["status"] == "available":
+            label = "أكد TikTok قبولها"
+        else:
+            label = "غير متاح"
+
+        lines.append(
+            f"@{row['username']} — {label}"
+        )
 
     bot.answer_callback_query(call.id)
+
     bot.send_message(
         call.message.chat.id,
         "\n".join(lines),
@@ -392,6 +763,7 @@ def saved_callback(call):
 
 @app.route("/")
 def home():
+
     return jsonify({
         "status": "online",
         "service": "TikTok Username Hunter"
@@ -400,7 +772,10 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "healthy"})
+
+    return jsonify({
+        "status": "healthy"
+    })
 
 
 # ================= START =================
@@ -409,16 +784,23 @@ init_db()
 
 
 def run_bot():
+
     while True:
+
         try:
+
             bot.infinity_polling(
                 skip_pending=True,
                 timeout=30,
                 long_polling_timeout=30
             )
+
         except Exception:
-            log.exception("Telegram polling error")
-            import time
+
+            log.exception(
+                "Telegram polling error"
+            )
+
             time.sleep(5)
 
 
@@ -426,4 +808,3 @@ threading.Thread(
     target=run_bot,
     daemon=True
 ).start()
-
