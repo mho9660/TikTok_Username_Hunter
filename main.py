@@ -25,11 +25,13 @@ DB_PATH = os.getenv("DB_PATH", "hunter.db")
 
 CHECK_DELAY = max(2, float(os.getenv("CHECK_DELAY_SECONDS", "3")))
 CHECK_TIMEOUT = 12
+
 BATCH_SIZE = 8
 MAX_ATTEMPTS = 100
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,9 +43,11 @@ log = logging.getLogger("TikTokHunter")
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
 
-# منع تشغيل أكثر من عملية توليد للمستخدم نفسه.
 ACTIVE_GENERATIONS = set()
 ACTIVE_GENERATIONS_LOCK = threading.Lock()
+
+
+# ================= USERNAME SETTINGS =================
 
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
 DIGITS = "0123456789"
@@ -53,7 +57,7 @@ CATEGORIES = {
     "letters": "حروف فقط",
     "digits": "أرقام فقط",
     "mixed": "حروف وأرقام",
-    "symbols": "مع نقطة أو شرطة سفلية",
+    "symbols": "حروف وأرقام مع نقطة أو _",
 }
 
 USER_AGENT = (
@@ -77,6 +81,7 @@ def connect_db():
 
 
 def init_db():
+
     with connect_db() as conn:
 
         conn.execute("""
@@ -102,7 +107,9 @@ def init_db():
 
 
 def ensure_user(user_id):
+
     with connect_db() as conn:
+
         conn.execute(
             "INSERT OR IGNORE INTO stats(user_id) VALUES (?)",
             (user_id,)
@@ -111,36 +118,44 @@ def ensure_user(user_id):
 
 # ================= GENERATOR =================
 
-def generate_username(category):
+def generate_username(category, length):
+
+    if length not in (3, 4):
+        raise ValueError("Invalid username length")
 
     if category == "letters":
-        return "".join(random.choices(LETTERS, k=4))
+
+        return "".join(
+            random.choices(LETTERS, k=length)
+        )
 
     if category == "digits":
-        return "".join(random.choices(DIGITS, k=4))
+
+        return "".join(
+            random.choices(DIGITS, k=length)
+        )
 
     if category == "mixed":
 
         chars = LETTERS + DIGITS
 
-        result = [
-            random.choice(LETTERS),
-            random.choice(DIGITS),
-            random.choice(chars),
-            random.choice(chars),
-        ]
-
-        random.shuffle(result)
-
-        return "".join(result)
+        return "".join(
+            random.choices(chars, k=length)
+        )
 
     if category == "symbols":
 
         chars = LETTERS + DIGITS
 
-        result = [random.choice(chars) for _ in range(4)]
+        result = [
+            random.choice(chars)
+            for _ in range(length)
+        ]
 
-        result[random.choice([1, 2])] = random.choice(SYMBOLS)
+        # النقطة أو الشرطة السفلية في الوسط فقط
+        position = random.randint(1, length - 2)
+
+        result[position] = random.choice(SYMBOLS)
 
         return "".join(result)
 
@@ -173,10 +188,11 @@ def reserve_candidate(user_id, category, username):
             return cur.lastrowid
 
         except sqlite3.IntegrityError:
+
             return None
 
 
-# ================= TIKTOK CHECKER =================
+# ================= TIKTOK DATA PARSER =================
 
 def find_user_detail(data):
 
@@ -204,17 +220,19 @@ def find_user_detail(data):
     return None
 
 
+# ================= TIKTOK CHECKER =================
+
 def check_tiktok_username(username):
     """
     taken:
-        الحساب ظهر في بيانات TikTok.
+        ظهرت بيانات حساب واضحة في استجابة TikTok.
 
     candidate:
-        TikTok أعاد حالة عدم العثور على الحساب.
-        يحتاج تأكيداً داخل التطبيق.
+        ظهرت حالة عدم العثور المعروفة في الاستجابة.
+        لا تعني ضمان توفر الاسم.
 
     unknown:
-        تعذر الفحص أو كانت النتيجة غير واضحة.
+        تعذر الفحص أو كانت الاستجابة غير واضحة.
     """
 
     url = "https://www.tiktok.com/@" + quote(username, safe="")
@@ -231,10 +249,20 @@ def check_tiktok_username(username):
     try:
 
         with urlopen(request, timeout=CHECK_TIMEOUT) as response:
+
+            http_status = response.status
+
             page = response.read(4_000_000).decode(
                 "utf-8",
                 errors="replace"
             )
+
+        log.info(
+            "TikTok response received | username=%s | HTTP=%s | bytes=%s",
+            username,
+            http_status,
+            len(page)
+        )
 
     except HTTPError as exc:
 
@@ -258,10 +286,12 @@ def check_tiktok_username(username):
     match = REHYDRATION_RE.search(page)
 
     if not match:
+
         log.warning(
             "TikTok page has no rehydration data | username=%s",
             username
         )
+
         return "unknown"
 
     try:
@@ -274,15 +304,18 @@ def check_tiktok_username(username):
             "Could not parse TikTok response | username=%s",
             username
         )
+
         return "unknown"
 
     detail = find_user_detail(payload)
 
     if not isinstance(detail, dict):
+
         log.warning(
             "User detail not found | username=%s",
             username
         )
+
         return "unknown"
 
     user_info = detail.get("userInfo")
@@ -293,23 +326,51 @@ def check_tiktok_username(username):
 
         if isinstance(user, dict):
 
-            if (
+            user_id = (
                 user.get("id")
                 or user.get("uid")
-                or user.get("uniqueId")
-            ):
+            )
+
+            unique_id = user.get("uniqueId")
+
+            log.info(
+                "TikTok user data | username=%s | id_present=%s | uniqueId=%s",
+                username,
+                bool(user_id),
+                unique_id
+            )
+
+            # لا نصنفه مستخدماً إلا عند وجود بيانات حساب واضحة
+            if user_id or unique_id:
+
                 return "taken"
 
     status_code = detail.get("statusCode")
 
     try:
+
         status_code = int(status_code)
+
     except (TypeError, ValueError):
+
+        log.warning(
+            "TikTok status code missing or invalid | username=%s | value=%s",
+            username,
+            status_code
+        )
+
         return "unknown"
 
-    # حالات عدم العثور على الملف الشخصي.
+    log.info(
+        "TikTok profile status | username=%s | statusCode=%s",
+        username,
+        status_code
+    )
+
+    # حالة عدم العثور على الملف الشخصي.
     # لا تعني ضمان إمكانية حجز الاسم.
     if status_code in (10202, 10221):
+
         return "candidate"
 
     return "unknown"
@@ -323,23 +384,12 @@ def main_keyboard():
 
     kb.add(
         InlineKeyboardButton(
-            "🔤 حروف فقط",
-            callback_data="gen:letters"
+            "🔹 يوزرات ثلاثية",
+            callback_data="length:3"
         ),
         InlineKeyboardButton(
-            "🔢 أرقام فقط",
-            callback_data="gen:digits"
-        )
-    )
-
-    kb.add(
-        InlineKeyboardButton(
-            "🔠 حروف وأرقام",
-            callback_data="gen:mixed"
-        ),
-        InlineKeyboardButton(
-            "✳️ نقطة أو _",
-            callback_data="gen:symbols"
+            "🔸 يوزرات رباعية",
+            callback_data="length:4"
         )
     )
 
@@ -357,11 +407,50 @@ def main_keyboard():
     return kb
 
 
+def category_keyboard(length):
+
+    kb = InlineKeyboardMarkup(row_width=2)
+
+    kb.add(
+        InlineKeyboardButton(
+            "🔤 حروف فقط",
+            callback_data=f"gen:{length}:letters"
+        ),
+        InlineKeyboardButton(
+            "🔢 أرقام فقط",
+            callback_data=f"gen:{length}:digits"
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
+            "🔠 حروف وأرقام",
+            callback_data=f"gen:{length}:mixed"
+        ),
+        InlineKeyboardButton(
+            "✳️ مع نقطة أو _",
+            callback_data=f"gen:{length}:symbols"
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
+            "🔙 رجوع",
+            callback_data="back:main"
+        )
+    )
+
+    return kb
+
+
 def candidate_keyboard(candidate_id, username):
 
     kb = InlineKeyboardMarkup(row_width=2)
 
-    url = "https://www.tiktok.com/@" + quote(username, safe="")
+    url = "https://www.tiktok.com/@" + quote(
+        username,
+        safe=""
+    )
 
     kb.add(
         InlineKeyboardButton(
@@ -391,21 +480,76 @@ def start(message):
 
     text = (
         "👋 أهلاً بك في TikTok Username Hunter\n\n"
-        "🎯 مولّد يوزرات تيك توك رباعية مع فحص مبدئي.\n\n"
+        "🎯 بوت البحث عن اليوزرات الثلاثية والرباعية.\n\n"
         "المميزات:\n"
-        "• استبعاد الحسابات التي تظهر في الفحص.\n"
-        "• عرض الأسماء المرشحة فقط.\n"
-        "• توليد حروف وأرقام ورموز.\n"
-        "• حفظ النتائج المؤكدة.\n"
+        "• البحث عن يوزرات من 3 خانات.\n"
+        "• البحث عن يوزرات من 4 خانات.\n"
+        "• حروف وأرقام وخليط ورموز.\n"
+        "• فحص مبدئي لحالة الاسم.\n"
+        "• حفظ النتائج التي تؤكدها بنفسك.\n"
         "• إحصائيات خاصة بك.\n\n"
         "⚠️ الفحص الخارجي لا يضمن توفر الاسم.\n"
         "التأكيد النهائي يكون من داخل تطبيق TikTok.\n\n"
-        "اختر نوع اليوزر:"
+        "اختر طول اليوزر:"
     )
 
     bot.send_message(
         message.chat.id,
         text,
+        reply_markup=main_keyboard()
+    )
+
+
+# ================= LENGTH SELECTION =================
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("length:")
+)
+def length_callback(call):
+
+    try:
+
+        length = int(
+            call.data.split(":")[1]
+        )
+
+    except (IndexError, ValueError):
+
+        bot.answer_callback_query(
+            call.id,
+            "اختيار غير صحيح"
+        )
+
+        return
+
+    if length not in (3, 4):
+
+        bot.answer_callback_query(
+            call.id,
+            "اختيار غير صحيح"
+        )
+
+        return
+
+    bot.answer_callback_query(call.id)
+
+    bot.send_message(
+        call.message.chat.id,
+        f"اختر نوع اليوزرات ذات {length} خانات:",
+        reply_markup=category_keyboard(length)
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data == "back:main"
+)
+def back_main_callback(call):
+
+    bot.answer_callback_query(call.id)
+
+    bot.send_message(
+        call.message.chat.id,
+        "اختر طول اليوزر:",
         reply_markup=main_keyboard()
     )
 
@@ -427,17 +571,19 @@ def update_candidate_status(candidate_id, status):
         ))
 
 
-def send_batch(chat_id, user_id, category):
+def send_batch(chat_id, user_id, category, length):
 
     log.info(
-        "Generation started | user_id=%s | category=%s",
+        "Generation started | user_id=%s | category=%s | length=%s",
         user_id,
-        category
+        category,
+        length
     )
 
     ensure_user(user_id)
 
     found = []
+
     checked = 0
     taken = 0
     unknown = 0
@@ -445,15 +591,18 @@ def send_batch(chat_id, user_id, category):
 
     bot.send_message(
         chat_id,
-        "⏳ جاري توليد اليوزرات وفحصها مبدئياً...\n"
-        "قد يستغرق ذلك بعض الوقت."
+        f"⏳ بدأ البحث عن يوزرات {length} خانات.\n"
+        "جاري التوليد والفحص المبدئي..."
     )
 
     while len(found) < BATCH_SIZE and attempts < MAX_ATTEMPTS:
 
         attempts += 1
 
-        username = generate_username(category)
+        username = generate_username(
+            category,
+            length
+        )
 
         candidate_id = reserve_candidate(
             user_id,
@@ -462,16 +611,20 @@ def send_batch(chat_id, user_id, category):
         )
 
         if candidate_id is None:
+
             log.info(
                 "Duplicate username skipped | username=%s",
                 username
             )
+
             continue
 
         log.info(
-            "Checking username | user_id=%s | username=%s | attempt=%s",
+            "Checking username | user_id=%s | username=%s | "
+            "length=%s | attempt=%s",
             user_id,
             username,
+            length,
             attempts
         )
 
@@ -522,13 +675,19 @@ def send_batch(chat_id, user_id, category):
                 "unknown"
             )
 
-        if len(found) < BATCH_SIZE:
+        if (
+            len(found) < BATCH_SIZE
+            and attempts < MAX_ATTEMPTS
+        ):
+
             time.sleep(CHECK_DELAY)
 
     log.info(
-        "Generation checks finished | user_id=%s | checked=%s | "
-        "candidates=%s | taken=%s | unknown=%s | attempts=%s",
+        "Generation checks finished | user_id=%s | "
+        "length=%s | checked=%s | candidates=%s | "
+        "taken=%s | unknown=%s | attempts=%s",
         user_id,
+        length,
         checked,
         len(found),
         taken,
@@ -541,9 +700,13 @@ def send_batch(chat_id, user_id, category):
         bot.send_message(
             chat_id,
             "لم أعثر على أسماء مرشحة في هذه الدفعة.\n\n"
+            f"📏 طول اليوزر: {length}\n"
+            f"🔍 تمت محاولة: {attempts}\n"
+            f"❌ حسابات ظهرت في الفحص: {taken}\n"
+            f"⚠️ تعذر التحقق منها: {unknown}\n\n"
             "قد تكون الأسماء مستخدمة أو تعذر على TikTok "
             "إكمال الفحص.\n"
-            "جرّب دفعة أخرى لاحقاً.",
+            "هذه النتيجة لا تثبت أن جميع الأسماء محجوزة.",
             reply_markup=main_keyboard()
         )
 
@@ -552,6 +715,7 @@ def send_batch(chat_id, user_id, category):
     bot.send_message(
         chat_id,
         f"🔎 نتائج الفحص:\n\n"
+        f"📏 طول اليوزر: {length}\n"
         f"🔍 تم فحص: {checked}\n"
         f"❌ حسابات تم استبعادها: {taken}\n"
         f"⚠️ تعذر فحصها: {unknown}\n"
@@ -566,22 +730,30 @@ def send_batch(chat_id, user_id, category):
             chat_id,
             f"@{username}\n\n"
             "الحالة: مرشح للفحص النهائي.\n"
-            "⚠️ لم يظهر له حساب عام، لكن هذا لا يضمن توفره.",
+            "⚠️ لا يعني ذلك ضمان توفره.",
             reply_markup=candidate_keyboard(
                 candidate_id,
                 username
             )
         )
 
+    bot.send_message(
+        chat_id,
+        "يمكنك بدء دفعة جديدة من القائمة:",
+        reply_markup=main_keyboard()
+    )
+
 
 # ================= BACKGROUND GENERATION =================
 
-def generation_worker(chat_id, user_id, category):
+def generation_worker(chat_id, user_id, category, length):
 
     log.info(
-        "Generation worker started | user_id=%s | category=%s",
+        "Generation worker started | user_id=%s | "
+        "category=%s | length=%s",
         user_id,
-        category
+        category,
+        length
     )
 
     try:
@@ -589,18 +761,22 @@ def generation_worker(chat_id, user_id, category):
         send_batch(
             chat_id,
             user_id,
-            category
+            category,
+            length
         )
 
     except Exception:
 
         log.exception(
-            "Generation worker failed | user_id=%s | category=%s",
+            "Generation worker failed | user_id=%s | "
+            "category=%s | length=%s",
             user_id,
-            category
+            category,
+            length
         )
 
         try:
+
             bot.send_message(
                 chat_id,
                 "حدث خطأ أثناء توليد اليوزرات وفحصها.\n"
@@ -608,17 +784,23 @@ def generation_worker(chat_id, user_id, category):
             )
 
         except Exception:
-            log.exception("Could not send generation error message")
+
+            log.exception(
+                "Could not send generation error message"
+            )
 
     finally:
 
         with ACTIVE_GENERATIONS_LOCK:
+
             ACTIVE_GENERATIONS.discard(user_id)
 
         log.info(
-            "Generation worker finished | user_id=%s | category=%s",
+            "Generation worker finished | user_id=%s | "
+            "category=%s | length=%s",
             user_id,
-            category
+            category,
+            length
         )
 
 
@@ -627,18 +809,9 @@ def generation_worker(chat_id, user_id, category):
 )
 def generate_callback(call):
 
-    category = call.data.split(":")[1]
+    parts = call.data.split(":")
 
-    user_id = call.from_user.id
-    chat_id = call.message.chat.id
-
-    log.info(
-        "Generation button pressed | user_id=%s | category=%s",
-        user_id,
-        category
-    )
-
-    if category not in CATEGORIES:
+    if len(parts) != 3:
 
         bot.answer_callback_query(
             call.id,
@@ -647,11 +820,48 @@ def generate_callback(call):
 
         return
 
+    try:
+
+        length = int(parts[1])
+        category = parts[2]
+
+    except (ValueError, IndexError):
+
+        bot.answer_callback_query(
+            call.id,
+            "اختيار غير صحيح"
+        )
+
+        return
+
+    if length not in (3, 4) or category not in CATEGORIES:
+
+        bot.answer_callback_query(
+            call.id,
+            "اختيار غير صحيح"
+        )
+
+        return
+
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+
+    log.info(
+        "Generation button pressed | user_id=%s | "
+        "category=%s | length=%s",
+        user_id,
+        category,
+        length
+    )
+
     with ACTIVE_GENERATIONS_LOCK:
 
         if user_id in ACTIVE_GENERATIONS:
+
             already_running = True
+
         else:
+
             ACTIVE_GENERATIONS.add(user_id)
             already_running = False
 
@@ -673,13 +883,18 @@ def generate_callback(call):
 
         bot.send_message(
             chat_id,
-            "⏳ بدأت عملية التوليد والفحص في الخلفية.\n"
-            "سيصلك الرد عند اكتمال النتائج، ويمكنك استخدام البوت أثناء الفحص."
+            "⏳ بدأت عملية البحث والفحص في الخلفية.\n"
+            "سيصلك الرد عند اكتمال النتائج."
         )
 
         worker = threading.Thread(
             target=generation_worker,
-            args=(chat_id, user_id, category),
+            args=(
+                chat_id,
+                user_id,
+                category,
+                length
+            ),
             daemon=True,
             name=f"generation-{user_id}"
         )
@@ -687,14 +902,17 @@ def generate_callback(call):
         worker.start()
 
         log.info(
-            "Generation thread launched | user_id=%s | category=%s",
+            "Generation thread launched | user_id=%s | "
+            "category=%s | length=%s",
             user_id,
-            category
+            category,
+            length
         )
 
     except Exception:
 
         with ACTIVE_GENERATIONS_LOCK:
+
             ACTIVE_GENERATIONS.discard(user_id)
 
         log.exception(
@@ -797,7 +1015,7 @@ def save_result(call, status):
         bot.send_message(
             call.message.chat.id,
             f"🎉 تم حفظ @{row['username']} "
-            "ضمن الأسماء التي أكد تطبيق TikTok قبولها."
+            "ضمن الأسماء التي أكدت قبولها داخل TikTok."
         )
 
     else:
@@ -812,6 +1030,7 @@ def save_result(call, status):
     func=lambda call: call.data.startswith("available:")
 )
 def available_callback(call):
+
     save_result(call, "available")
 
 
@@ -819,6 +1038,7 @@ def available_callback(call):
     func=lambda call: call.data.startswith("taken:")
 )
 def taken_callback(call):
+
     save_result(call, "taken")
 
 
@@ -840,7 +1060,7 @@ def show_stats(chat_id, user_id):
         "📊 إحصائياتك\n\n"
         f"🎲 إجمالي الأسماء المفحوصة: {row['generated']}\n"
         f"✅ أكد TikTok قبولها: {row['available']}\n"
-        f"❌ أسماء غير متاحة: {row['taken']}"
+        f"❌ أسماء ظهرت كمستخدمة: {row['taken']}"
     )
 
     bot.send_message(
@@ -889,7 +1109,8 @@ def saved_callback(call):
 
         bot.send_message(
             call.message.chat.id,
-            "لا توجد نتائج مؤكدة محفوظة حتى الآن."
+            "لا توجد نتائج مؤكدة محفوظة حتى الآن.",
+            reply_markup=main_keyboard()
         )
 
         return
@@ -899,8 +1120,11 @@ def saved_callback(call):
     for row in rows:
 
         if row["status"] == "available":
+
             label = "أكد TikTok قبولها"
+
         else:
+
             label = "غير متاح"
 
         lines.append(
