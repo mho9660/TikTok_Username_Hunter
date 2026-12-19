@@ -1,3 +1,4 @@
+
 import os
 import re
 import json
@@ -24,6 +25,7 @@ from flask import Flask, jsonify, request, abort
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "hunter.db")
+
 RENDER_EXTERNAL_URL = os.getenv(
     "RENDER_EXTERNAL_URL", ""
 ).strip().rstrip("/")
@@ -70,7 +72,6 @@ log = logging.getLogger("TikTokHunter")
 
 # ================= BOT =================
 
-# معالجة تحديثات Telegram بشكل متزامن
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
 app = Flask(__name__)
@@ -85,18 +86,25 @@ WEBHOOK_CONFIGURED = False
 # ================= TELEGRAM RELIABLE SENDING =================
 
 def send_message_with_retry(chat_id, text, **kwargs):
-    """Retry temporary Telegram delivery failures."""
 
     max_retries = 4
     last_error = None
 
     for attempt in range(max_retries):
+
         try:
-            return bot.send_message(
+            result = bot.send_message(
                 chat_id,
                 text,
                 **kwargs
             )
+
+            log.info(
+                "Telegram message sent | chat_id=%s",
+                chat_id
+            )
+
+            return result
 
         except requests.exceptions.RequestException as exc:
             last_error = exc
@@ -105,6 +113,7 @@ def send_message_with_retry(chat_id, text, **kwargs):
             last_error = exc
 
         except telebot.apihelper.ApiTelegramException as exc:
+
             error_code = getattr(exc, "error_code", None)
 
             if error_code is not None and error_code != 429 and error_code < 500:
@@ -113,6 +122,7 @@ def send_message_with_retry(chat_id, text, **kwargs):
             last_error = exc
 
         if attempt < max_retries - 1:
+
             delay = min(2 ** (attempt + 1), 8)
 
             log.warning(
@@ -140,17 +150,15 @@ def send_message_with_retry(chat_id, text, **kwargs):
 # ================= WEBHOOK SETUP =================
 
 def configure_webhook():
-    """
-    Configure Telegram webhook once per application process.
-    No getUpdates/polling connection is started.
-    """
 
     global WEBHOOK_CONFIGURED
 
     if not RENDER_EXTERNAL_URL:
+
         log.warning(
             "RENDER_EXTERNAL_URL is missing; webhook was not configured."
         )
+
         return False
 
     with WEBHOOK_SETUP_LOCK:
@@ -163,6 +171,7 @@ def configure_webhook():
         for attempt in range(4):
 
             try:
+
                 result = bot.set_webhook(
                     url=webhook_url,
                     secret_token=WEBHOOK_SECRET,
@@ -174,6 +183,7 @@ def configure_webhook():
                 )
 
                 if result:
+
                     WEBHOOK_CONFIGURED = True
 
                     log.info(
@@ -188,15 +198,14 @@ def configure_webhook():
                 )
 
             except Exception:
+
                 log.exception(
                     "Telegram webhook setup failed | attempt=%s/4",
                     attempt + 1
                 )
 
             if attempt < 3:
-                time.sleep(
-                    min(2 ** (attempt + 1), 8)
-                )
+                time.sleep(min(2 ** (attempt + 1), 8))
 
         return False
 
@@ -229,6 +238,7 @@ REHYDRATION_RE = re.compile(
 # ================= DATABASE =================
 
 def connect_db():
+
     conn = sqlite3.connect(
         DB_PATH,
         timeout=20
@@ -275,31 +285,68 @@ def ensure_user(user_id):
         )
 
 
-# ================= GENERATOR =================
+# ================= IMPROVED GENERATOR =================
 
 def generate_username(category, length):
 
     if length not in (3, 4):
         raise ValueError("Invalid username length")
 
+    # حروف فقط
     if category == "letters":
+
         return "".join(
             random.choices(LETTERS, k=length)
         )
 
+    # أرقام فقط
     if category == "digits":
+
         return "".join(
             random.choices(DIGITS, k=length)
         )
 
+    # حروف وأرقام بتركيبات متنوعة
     if category == "mixed":
 
-        chars = LETTERS + DIGITS
+        if length == 3:
+
+            patterns = [
+                ("L", "L", "D"),
+                ("L", "D", "L"),
+                ("D", "L", "L"),
+                ("L", "D", "D"),
+                ("D", "L", "D"),
+                ("D", "D", "L"),
+            ]
+
+        else:
+
+            patterns = [
+                ("L", "L", "L", "D"),
+                ("L", "L", "D", "L"),
+                ("L", "D", "L", "L"),
+                ("D", "L", "L", "L"),
+                ("L", "L", "D", "D"),
+                ("L", "D", "L", "D"),
+                ("L", "D", "D", "L"),
+                ("D", "L", "D", "L"),
+                ("D", "D", "L", "L"),
+                ("D", "L", "L", "D"),
+                ("D", "D", "D", "L"),
+                ("D", "L", "D", "D"),
+            ]
+
+        pattern = random.choice(patterns)
 
         return "".join(
-            random.choices(chars, k=length)
+            random.choice(
+                LETTERS if kind == "L" else DIGITS
+            )
+            for kind in pattern
         )
 
+    # حروف وأرقام مع نقطة أو شرطة سفلية
     if category == "symbols":
 
         chars = LETTERS + DIGITS
@@ -309,14 +356,30 @@ def generate_username(category, length):
             for _ in range(length)
         ]
 
-        position = random.randint(1, length - 2)
+        # الرمز لا يكون في البداية أو النهاية
+        inner_positions = list(range(1, length - 1))
 
-        result[position] = random.choice(SYMBOLS)
+        symbol_count = 1
+
+        # في اليوزر الرباعي نسمح أحياناً برمزين
+        if length == 4 and random.random() < 0.35:
+            symbol_count = 2
+
+        positions = random.sample(
+            inner_positions,
+            k=symbol_count
+        )
+
+        for position in positions:
+
+            result[position] = random.choice(SYMBOLS)
 
         return "".join(result)
 
     raise ValueError("Invalid category")
 
+
+# ================= RESERVE CANDIDATE =================
 
 def reserve_candidate(user_id, category, username):
 
@@ -379,6 +442,7 @@ def find_user_detail(data):
 # ================= TIKTOK CHECKER =================
 
 def check_tiktok_username(username):
+
     """
     taken:
         uniqueId matches the requested username.
@@ -1402,7 +1466,6 @@ def telegram_webhook():
                 callback.get("data")
             )
 
-        # معالجة التحديث بشكل متزامن
         bot.process_new_updates([update])
 
         log.info(
@@ -1420,8 +1483,6 @@ def telegram_webhook():
             "Failed to process incoming Telegram webhook update"
         )
 
-        # إرجاع 500 حتى يظهر الخطأ بوضوح
-        # ويمكن لـ Telegram إعادة محاولة إرسال التحديث.
         return jsonify({
             "ok": False,
             "error": "Update processing failed"
