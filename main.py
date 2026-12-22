@@ -41,7 +41,7 @@ CHECK_DELAY = max(2, float(os.getenv("CHECK_DELAY_SECONDS", "3")))
 CHECK_TIMEOUT = 12
 
 BATCH_SIZE = 8
-MAX_ATTEMPTS = 20
+MAX_ATTEMPTS = 250
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
