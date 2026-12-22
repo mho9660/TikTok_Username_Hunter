@@ -27,7 +27,6 @@ from flask import Flask, jsonify, request, abort
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
 if not WEBHOOK_SECRET and BOT_TOKEN:
@@ -64,9 +63,7 @@ logging.basicConfig(
 
 log = logging.getLogger("TikTokHunter")
 
-# Diagnostic change: process Telegram updates synchronously.
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
-
 app = Flask(__name__)
 
 ACTIVE_GENERATIONS = set()
@@ -79,12 +76,12 @@ WEBHOOK_CONFIGURED = False
 # ================= TELEGRAM RELIABLE SENDING =================
 
 def send_message_with_retry(chat_id, text, **kwargs):
-    """Retry temporary Telegram delivery failures."""
 
     max_retries = 4
     last_error = None
 
     for attempt in range(max_retries):
+
         try:
             return bot.send_message(chat_id, text, **kwargs)
 
@@ -95,6 +92,7 @@ def send_message_with_retry(chat_id, text, **kwargs):
             last_error = exc
 
         except telebot.apihelper.ApiTelegramException as exc:
+
             error_code = getattr(exc, "error_code", None)
 
             if error_code is not None and error_code != 429 and error_code < 500:
@@ -103,6 +101,7 @@ def send_message_with_retry(chat_id, text, **kwargs):
             last_error = exc
 
         if attempt < max_retries - 1:
+
             delay = min(2 ** (attempt + 1), 8)
 
             log.warning(
@@ -130,18 +129,15 @@ def send_message_with_retry(chat_id, text, **kwargs):
 # ================= WEBHOOK SETUP =================
 
 def configure_webhook():
-    """
-    Configure Telegram webhook once per application process.
-    No getUpdates/polling connection is started.
-    """
 
     global WEBHOOK_CONFIGURED
 
     if not RENDER_EXTERNAL_URL:
+
         log.warning(
-            "RENDER_EXTERNAL_URL is missing; webhook was not configured. "
-            "Set it to the public Render service URL."
+            "RENDER_EXTERNAL_URL is missing; webhook was not configured."
         )
+
         return False
 
     with WEBHOOK_SETUP_LOCK:
@@ -154,14 +150,16 @@ def configure_webhook():
         for attempt in range(4):
 
             try:
+
                 result = bot.set_webhook(
                     url=webhook_url,
                     secret_token=WEBHOOK_SECRET,
-                    drop_pending_updates=True,
+                    drop_pending_updates=False,
                     allowed_updates=["message", "callback_query"]
                 )
 
                 if result:
+
                     WEBHOOK_CONFIGURED = True
 
                     log.info(
@@ -174,6 +172,7 @@ def configure_webhook():
                 log.error("Telegram set_webhook returned False")
 
             except Exception:
+
                 log.exception(
                     "Telegram webhook setup failed | attempt=%s/4",
                     attempt + 1
@@ -192,10 +191,7 @@ DIGITS = "0123456789"
 SYMBOLS = "._"
 
 CATEGORIES = {
-    "letters": "حروف فقط",
-    "digits": "أرقام فقط",
-    "mixed": "حروف وأرقام",
-    "symbols": "حروف وأرقام مع نقطة أو _",
+    "all": "صيد رباعي شامل"
 }
 
 USER_AGENT = (
@@ -215,9 +211,7 @@ REHYDRATION_RE = re.compile(
 def connect_db():
 
     if not DATABASE_URL:
-        raise RuntimeError(
-            "DATABASE_URL is missing; configure Supabase PostgreSQL in Render"
-        )
+        raise RuntimeError("DATABASE_URL is missing")
 
     return psycopg.connect(
         DATABASE_URL,
@@ -391,39 +385,52 @@ def get_job_candidates(job_id):
 
 def generate_username(category, length):
 
-    if length not in (3, 4):
-        raise ValueError("Invalid username length")
+    if length != 4:
+        raise ValueError("Only 4-character usernames are supported")
 
-    if category == "letters":
-        return "".join(random.choices(LETTERS, k=length))
+    # دمج الأنواع الأربعة واختيار نوع عشوائي في كل محاولة
+    pattern = random.choice([
+        "letters",
+        "digits",
+        "mixed",
+        "symbols"
+    ])
 
-    if category == "digits":
-        return "".join(random.choices(DIGITS, k=length))
+    if pattern == "letters":
 
-    if category == "mixed":
+        return "".join(
+            random.choices(LETTERS, k=4)
+        )
+
+    if pattern == "digits":
+
+        return "".join(
+            random.choices(DIGITS, k=4)
+        )
+
+    if pattern == "mixed":
 
         chars = LETTERS + DIGITS
 
         return "".join(
-            random.choices(chars, k=length)
+            random.choices(chars, k=4)
         )
 
-    if category == "symbols":
+    if pattern == "symbols":
 
         chars = LETTERS + DIGITS
 
         result = [
             random.choice(chars)
-            for _ in range(length)
+            for _ in range(4)
         ]
 
-        position = random.randint(1, length - 2)
-
+        position = random.randint(1, 2)
         result[position] = random.choice(SYMBOLS)
 
         return "".join(result)
 
-    raise ValueError("Invalid category")
+    raise ValueError("Invalid generation pattern")
 
 
 def reserve_candidate(user_id, category, username, job_id):
@@ -493,10 +500,18 @@ def find_user_detail(data):
 # ================= TIKTOK CHECKER =================
 
 def check_tiktok_username(username):
+
     """
-    taken: uniqueId matches the requested username.
-    candidate: TikTok returned a known not-found status code.
-    unknown: response was unclear or request failed.
+    taken:
+        TikTok returned a profile whose uniqueId matches the requested name.
+
+    candidate:
+        TikTok returned one of the recognized not-found status codes.
+
+    unknown:
+        Response was unclear, blocked, incomplete, or request failed.
+
+    candidate does NOT guarantee that TikTok will allow the name to be registered.
     """
 
     url = "https://www.tiktok.com/@" + quote(
@@ -665,12 +680,8 @@ def main_keyboard():
 
     kb.add(
         InlineKeyboardButton(
-            "🔹 يوزرات ثلاثية",
-            callback_data="length:3"
-        ),
-        InlineKeyboardButton(
-            "🔸 يوزرات رباعية",
-            callback_data="length:4"
+            "🎯 صيد يوزرات رباعية",
+            callback_data="gen:4:all"
         )
     )
 
@@ -682,42 +693,6 @@ def main_keyboard():
         InlineKeyboardButton(
             "📁 نتائجي",
             callback_data="saved"
-        )
-    )
-
-    return kb
-
-
-def category_keyboard(length):
-
-    kb = InlineKeyboardMarkup(row_width=2)
-
-    kb.add(
-        InlineKeyboardButton(
-            "🔤 حروف فقط",
-            callback_data=f"gen:{length}:letters"
-        ),
-        InlineKeyboardButton(
-            "🔢 أرقام فقط",
-            callback_data=f"gen:{length}:digits"
-        )
-    )
-
-    kb.add(
-        InlineKeyboardButton(
-            "🔠 حروف وأرقام",
-            callback_data=f"gen:{length}:mixed"
-        ),
-        InlineKeyboardButton(
-            "✳️ مع نقطة أو _",
-            callback_data=f"gen:{length}:symbols"
-        )
-    )
-
-    kb.add(
-        InlineKeyboardButton(
-            "🔙 رجوع",
-            callback_data="back:main"
         )
     )
 
@@ -767,71 +742,21 @@ def start(message):
 
     text = (
         "👋 أهلاً بك في TikTok Username Hunter\n\n"
-        "🎯 بوت البحث عن اليوزرات الثلاثية والرباعية.\n\n"
+        "🎯 بوت صيد اليوزرات الرباعية فقط.\n\n"
         "المميزات:\n"
-        "• البحث عن يوزرات من 3 خانات.\n"
-        "• البحث عن يوزرات من 4 خانات.\n"
-        "• حروف وأرقام وخليط ورموز.\n"
+        "• توليد رباعيات متنوعة تلقائياً.\n"
+        "• دمج الحروف والأرقام والنقطة والشرطة السفلية.\n"
         "• فحص مبدئي لحالة الاسم.\n"
         "• حفظ النتائج التي تؤكدها بنفسك.\n"
         "• إحصائيات خاصة بك.\n\n"
         "⚠️ الفحص الخارجي لا يضمن توفر الاسم.\n"
         "التأكيد النهائي يكون من داخل تطبيق TikTok.\n\n"
-        "اختر طول اليوزر:"
+        "اضغط للبدء:"
     )
 
     send_message_with_retry(
         message.chat.id,
         text,
-        reply_markup=main_keyboard()
-    )
-
-
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("length:")
-)
-def length_callback(call):
-
-    try:
-        length = int(call.data.split(":")[1])
-
-    except (IndexError, ValueError):
-
-        bot.answer_callback_query(
-            call.id,
-            "اختيار غير صحيح"
-        )
-
-        return
-
-    if length not in (3, 4):
-
-        bot.answer_callback_query(
-            call.id,
-            "اختيار غير صحيح"
-        )
-
-        return
-
-    bot.answer_callback_query(call.id)
-
-    send_message_with_retry(
-        call.message.chat.id,
-        f"اختر نوع اليوزرات ذات {length} خانات:",
-        reply_markup=category_keyboard(length)
-    )
-
-
-@bot.callback_query_handler(
-    func=lambda call: call.data == "back:main"
-)
-def back_main_callback(call):
-
-    bot.answer_callback_query(call.id)
-
-    send_message_with_retry(
-        call.message.chat.id,
-        "اختر طول اليوزر:",
         reply_markup=main_keyboard()
     )
 
@@ -859,10 +784,9 @@ def update_candidate_status(candidate_id, status):
 def send_batch(chat_id, user_id, category, length, job_id):
 
     log.info(
-        "Generation started | job_id=%s | user_id=%s | category=%s | length=%s",
+        "Generation started | job_id=%s | user_id=%s | length=%s",
         job_id,
         user_id,
-        category,
         length
     )
 
@@ -895,13 +819,13 @@ def send_batch(chat_id, user_id, category, length, job_id):
         attempts += 1
 
         username = generate_username(
-            category,
-            length
+            "all",
+            4
         )
 
         candidate_id = reserve_candidate(
             user_id,
-            category,
+            "all",
             username,
             job_id
         )
@@ -914,8 +838,9 @@ def send_batch(chat_id, user_id, category, length, job_id):
             )
 
             log.info(
-                "Duplicate username skipped | username=%s",
-                username
+                "Duplicate username skipped | username=%s | attempt=%s",
+                username,
+                attempts
             )
 
             continue
@@ -1011,8 +936,8 @@ def send_batch(chat_id, user_id, category, length, job_id):
         send_message_with_retry(
             chat_id,
             "لم أعثر على أسماء مرشحة في هذه الدفعة.\n\n"
-            f"📏 طول اليوزر: {length}\n"
-            f"🔍 تمت محاولة: {attempts}\n"
+            f"📏 طول اليوزر: 4 خانات\n"
+            f"🔍 عدد المحاولات: {attempts}\n"
             f"❌ حسابات ظهرت في الفحص: {taken}\n"
             f"⚠️ تعذر التحقق منها: {unknown}\n\n"
             "قد تكون الأسماء مستخدمة أو تعذر على TikTok إكمال الفحص.\n"
@@ -1035,7 +960,7 @@ def send_batch(chat_id, user_id, category, length, job_id):
     send_message_with_retry(
         chat_id,
         f"🔎 نتائج الفحص:\n\n"
-        f"📏 طول اليوزر: {length}\n"
+        f"📏 طول اليوزر: 4 خانات\n"
         f"🔍 تم فحص: {checked}\n"
         f"❌ حسابات تم استبعادها: {taken}\n"
         f"⚠️ تعذر فحصها: {unknown}\n"
@@ -1059,7 +984,7 @@ def send_batch(chat_id, user_id, category, length, job_id):
 
     send_message_with_retry(
         chat_id,
-        "يمكنك بدء دفعة جديدة من القائمة:",
+        "يمكنك بدء عملية صيد جديدة من القائمة:",
         reply_markup=main_keyboard()
     )
 
@@ -1169,7 +1094,7 @@ def generate_callback(call):
 
         return
 
-    if length not in (3, 4) or category not in CATEGORIES:
+    if length != 4 or category != "all":
 
         bot.answer_callback_query(
             call.id,
@@ -1182,9 +1107,8 @@ def generate_callback(call):
     chat_id = call.message.chat.id
 
     log.info(
-        "Generation button pressed | user_id=%s | category=%s | length=%s",
+        "Generation button pressed | user_id=%s | length=%s",
         user_id,
-        category,
         length
     )
 
@@ -1215,15 +1139,15 @@ def generate_callback(call):
 
         send_message_with_retry(
             chat_id,
-            "⏳ بدأت عملية البحث والفحص في الخلفية.\n"
+            "⏳ بدأت عملية صيد اليوزرات الرباعية في الخلفية.\n"
             "سيصلك الرد عند اكتمال النتائج."
         )
 
         job_id = create_generation_job(
             chat_id,
             user_id,
-            category,
-            length
+            "all",
+            4
         )
 
         worker = threading.Thread(
@@ -1231,8 +1155,8 @@ def generate_callback(call):
             args=(
                 chat_id,
                 user_id,
-                category,
-                length,
+                "all",
+                4,
                 job_id
             ),
             daemon=True,
@@ -1242,10 +1166,9 @@ def generate_callback(call):
         worker.start()
 
         log.info(
-            "Generation thread launched | user_id=%s | category=%s | length=%s",
+            "Generation thread launched | user_id=%s | job_id=%s",
             user_id,
-            category,
-            length
+            job_id
         )
 
     except Exception:
@@ -1544,7 +1467,6 @@ def telegram_webhook():
 
         data = request.get_json()
 
-        # Diagnostic log: confirms Telegram update reached Flask.
         log.info(
             "Telegram update received | update_id=%s | message=%s | callback=%s",
             data.get("update_id"),
@@ -1580,9 +1502,19 @@ def telegram_webhook():
 
 def resume_pending_jobs():
 
-    # Interrupted checks are marked unknown, not available.
     with connect_db() as conn:
 
+        # إنهاء المهام القديمة ذات الطول 3؛ البوت أصبح رباعياً فقط.
+        conn.execute(
+            """
+            UPDATE generation_jobs
+            SET status = 'completed', updated_at = NOW()
+            WHERE length != 4
+            AND status IN ('running', 'queued')
+            """
+        )
+
+        # الأسماء التي توقف فحصها أثناء إعادة التشغيل تصبح غير محسومة.
         conn.execute(
             """
             UPDATE candidates
@@ -1599,6 +1531,17 @@ def resume_pending_jobs():
             UPDATE generation_jobs
             SET status = 'queued', updated_at = NOW()
             WHERE status IN ('running', 'queued')
+            AND length = 4
+            """
+        )
+
+        # المهام الرباعية القديمة ستستكمل باستخدام التوليد المدمج.
+        conn.execute(
+            """
+            UPDATE generation_jobs
+            SET category = 'all'
+            WHERE status = 'queued'
+            AND length = 4
             """
         )
 
@@ -1607,6 +1550,7 @@ def resume_pending_jobs():
             SELECT *
             FROM generation_jobs
             WHERE status = 'queued'
+            AND length = 4
             ORDER BY id
             """
         ).fetchall()
@@ -1626,7 +1570,7 @@ def resume_pending_jobs():
 
             send_message_with_retry(
                 int(job["chat_id"]),
-                "♻️ تمت استعادة عملية الفحص السابقة بعد إعادة تشغيل الخدمة، "
+                "♻️ تمت استعادة عملية الصيد السابقة بعد إعادة تشغيل الخدمة، "
                 "وسيتم إكمالها من آخر تقدم محفوظ."
             )
 
@@ -1642,8 +1586,8 @@ def resume_pending_jobs():
             args=(
                 int(job["chat_id"]),
                 user_id,
-                job["category"],
-                int(job["length"]),
+                "all",
+                4,
                 int(job["id"])
             ),
             daemon=True,
@@ -1668,5 +1612,7 @@ configure_webhook()
 resume_pending_jobs()
 
 log.info(
-    "TikTok Username Hunter application initialized with Supabase PostgreSQL"
+    "TikTok Username Hunter initialized | Supabase PostgreSQL | "
+    "Four-character unified generation | MAX_ATTEMPTS=%s",
+    MAX_ATTEMPTS
 )
