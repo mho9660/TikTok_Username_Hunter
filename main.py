@@ -42,6 +42,9 @@ CHECK_TIMEOUT = 12
 BATCH_SIZE = 8
 MAX_ATTEMPTS = 250
 
+# إذا لم يتحدث تقدم المهمة خلال هذه المدة تعتبر عالقة
+STALE_JOB_MINUTES = 5
+
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
 
@@ -279,6 +282,11 @@ def init_db():
             ON generation_jobs(status)
         """)
 
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_jobs_user_status
+            ON generation_jobs(user_id, status)
+        """)
+
 
 def ensure_user(user_id):
 
@@ -294,21 +302,117 @@ def ensure_user(user_id):
         )
 
 
-def create_generation_job(chat_id, user_id, category, length):
+# ================= JOB MANAGEMENT =================
+
+def claim_generation_job(chat_id, user_id, category, length):
+
+    """
+    حجز مهمة للمستخدم باستخدام PostgreSQL.
+
+    - يمنع المهمات المتزامنة للمستخدم نفسه.
+    - يعيد استخدام المهمة المعلقة.
+    - يستعيد المهمة التي توقفت عن تحديث تقدمها.
+    """
 
     with connect_db() as conn:
+
+        # قفل خاص بالمستخدم داخل معاملة قاعدة البيانات
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (int(user_id),)
+        )
+
+        # استعادة المهام العالقة فقط إذا لم يتحدث تقدمها منذ 5 دقائق
+        stale = conn.execute(
+            """
+            UPDATE generation_jobs
+            SET status = 'queued',
+                updated_at = NOW()
+            WHERE user_id = %s
+              AND length = 4
+              AND status = 'running'
+              AND updated_at < NOW() - (%s * INTERVAL '1 minute')
+            RETURNING id
+            """,
+            (user_id, STALE_JOB_MINUTES)
+        ).fetchall()
+
+        for row in stale:
+
+            log.warning(
+                "Stale generation job recovered | user_id=%s | job_id=%s",
+                user_id,
+                row["id"]
+            )
+
+        existing = conn.execute(
+            """
+            SELECT *
+            FROM generation_jobs
+            WHERE user_id = %s
+              AND length = 4
+              AND status IN ('queued', 'running')
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (user_id,)
+        ).fetchone()
+
+        if existing:
+
+            if existing["status"] == "running":
+
+                log.info(
+                    "Active generation job found | user_id=%s | job_id=%s",
+                    user_id,
+                    existing["id"]
+                )
+
+                return int(existing["id"]), False
+
+            updated = conn.execute(
+                """
+                UPDATE generation_jobs
+                SET status = 'running',
+                    updated_at = NOW(),
+                    category = 'all',
+                    chat_id = %s
+                WHERE id = %s
+                  AND status = 'queued'
+                RETURNING id
+                """,
+                (chat_id, existing["id"])
+            ).fetchone()
+
+            if updated:
+
+                log.info(
+                    "Queued generation job claimed | user_id=%s | job_id=%s",
+                    user_id,
+                    updated["id"]
+                )
+
+                return int(updated["id"]), True
+
+            return int(existing["id"]), False
 
         row = conn.execute(
             """
             INSERT INTO generation_jobs
             (user_id, chat_id, category, length, status)
-            VALUES (%s, %s, %s, %s, 'queued')
+            VALUES (%s, %s, %s, %s, 'running')
             RETURNING id
             """,
             (user_id, chat_id, category, length)
         ).fetchone()
 
-        return row["id"]
+        log.info(
+            "New generation job created | user_id=%s | job_id=%s",
+            user_id,
+            row["id"]
+        )
+
+        return int(row["id"]), True
 
 
 def update_job_progress(job_id, **values):
@@ -374,7 +478,7 @@ def get_job_candidates(job_id):
             SELECT id, username
             FROM candidates
             WHERE job_id = %s
-            AND status = 'candidate'
+              AND status = 'candidate'
             ORDER BY id
             """,
             (job_id,)
@@ -388,7 +492,6 @@ def generate_username(category, length):
     if length != 4:
         raise ValueError("Only 4-character usernames are supported")
 
-    # دمج الأنواع الأربعة واختيار نوع عشوائي في كل محاولة
     pattern = random.choice([
         "letters",
         "digits",
@@ -1064,6 +1167,8 @@ def generation_worker(chat_id, user_id, category, length, job_id):
         )
 
 
+# ================= GENERATION CALLBACK =================
+
 @bot.callback_query_handler(
     func=lambda call: call.data.startswith("gen:")
 )
@@ -1112,43 +1217,53 @@ def generate_callback(call):
         length
     )
 
-    with ACTIVE_GENERATIONS_LOCK:
+    try:
 
-        if user_id in ACTIVE_GENERATIONS:
-            already_running = True
-
-        else:
-            ACTIVE_GENERATIONS.add(user_id)
-            already_running = False
-
-    if already_running:
-
-        bot.answer_callback_query(
-            call.id,
-            "لديك عملية فحص تعمل بالفعل"
+        job_id, should_start = claim_generation_job(
+            chat_id,
+            user_id,
+            "all",
+            4
         )
 
-        return
+        if not should_start:
 
-    try:
+            log.warning(
+                "Generation rejected | active database job | "
+                "user_id=%s | job_id=%s",
+                user_id,
+                job_id
+            )
+
+            bot.answer_callback_query(
+                call.id,
+                "لديك بالفعل مهمة قيد التشغيل"
+            )
+
+            return
 
         bot.answer_callback_query(
             call.id,
             "بدأ الفحص"
         )
 
-        send_message_with_retry(
-            chat_id,
-            "⏳ بدأت عملية صيد اليوزرات الرباعية في الخلفية.\n"
-            "سيصلك الرد عند اكتمال النتائج."
-        )
+        with ACTIVE_GENERATIONS_LOCK:
+            ACTIVE_GENERATIONS.add(user_id)
 
-        job_id = create_generation_job(
-            chat_id,
-            user_id,
-            "all",
-            4
-        )
+        try:
+
+            send_message_with_retry(
+                chat_id,
+                "⏳ بدأت عملية صيد اليوزرات الرباعية في الخلفية.\n"
+                "سيصلك الرد عند اكتمال النتائج."
+            )
+
+        except Exception:
+
+            log.exception(
+                "Could not send generation start message | job_id=%s",
+                job_id
+            )
 
         worker = threading.Thread(
             target=generation_worker,
@@ -1160,7 +1275,7 @@ def generate_callback(call):
                 job_id
             ),
             daemon=True,
-            name=f"generation-{user_id}"
+            name=f"generation-{job_id}"
         )
 
         worker.start()
@@ -1177,11 +1292,19 @@ def generate_callback(call):
             ACTIVE_GENERATIONS.discard(user_id)
 
         log.exception(
-            "Could not launch generation thread | user_id=%s",
+            "Could not launch generation | user_id=%s",
             user_id
         )
 
-        raise
+        try:
+
+            bot.answer_callback_query(
+                call.id,
+                "حدث خطأ أثناء بدء الصيد، حاول مرة أخرى"
+            )
+
+        except Exception:
+            pass
 
 
 # ================= SAVE RESULTS =================
@@ -1371,7 +1494,7 @@ def saved_callback(call):
             SELECT username, status
             FROM candidates
             WHERE user_id = %s
-            AND status IN ('available', 'taken')
+              AND status IN ('available', 'taken')
             ORDER BY checked_at DESC
             LIMIT 20
             """,
@@ -1471,7 +1594,8 @@ def telegram_webhook():
             "Telegram update received | update_id=%s | message=%s | callback=%s",
             data.get("update_id"),
             bool(data.get("message")),
-            bool(data.get("callback_query"))
+            bool(data.get("callback_query")
+            )
         )
 
         update = telebot.types.Update.de_json(data)
@@ -1504,21 +1628,23 @@ def resume_pending_jobs():
 
     with connect_db() as conn:
 
-        # إنهاء المهام القديمة ذات الطول 3؛ البوت أصبح رباعياً فقط.
+        # إنهاء المهام القديمة ذات الأطوال غير الرباعية
         conn.execute(
             """
             UPDATE generation_jobs
-            SET status = 'completed', updated_at = NOW()
+            SET status = 'completed',
+                updated_at = NOW()
             WHERE length != 4
-            AND status IN ('running', 'queued')
+              AND status IN ('running', 'queued')
             """
         )
 
-        # الأسماء التي توقف فحصها أثناء إعادة التشغيل تصبح غير محسومة.
+        # استعادة الأسماء التي توقف فحصها أثناء إعادة التشغيل
         conn.execute(
             """
             UPDATE candidates
-            SET status = 'unknown', checked_at = %s
+            SET status = 'unknown',
+                checked_at = %s
             WHERE status = 'checking'
             """,
             (
@@ -1526,22 +1652,23 @@ def resume_pending_jobs():
             )
         )
 
+        # تحويل المهام الرباعية التي كانت تعمل إلى مهام معلقة
         conn.execute(
             """
             UPDATE generation_jobs
-            SET status = 'queued', updated_at = NOW()
-            WHERE status IN ('running', 'queued')
-            AND length = 4
+            SET status = 'queued',
+                updated_at = NOW()
+            WHERE status = 'running'
+              AND length = 4
             """
         )
 
-        # المهام الرباعية القديمة ستستكمل باستخدام التوليد المدمج.
         conn.execute(
             """
             UPDATE generation_jobs
             SET category = 'all'
             WHERE status = 'queued'
-            AND length = 4
+              AND length = 4
             """
         )
 
@@ -1550,14 +1677,31 @@ def resume_pending_jobs():
             SELECT *
             FROM generation_jobs
             WHERE status = 'queued'
-            AND length = 4
+              AND length = 4
             ORDER BY id
             """
         ).fetchall()
 
+    resumed_users = set()
+
     for job in jobs:
 
         user_id = int(job["user_id"])
+        job_id = int(job["id"])
+
+        # لا نشغل مهمتين للمستخدم نفسه عند الاستعادة
+        if user_id in resumed_users:
+
+            log.warning(
+                "Duplicate queued job skipped during recovery | "
+                "user_id=%s | job_id=%s",
+                user_id,
+                job_id
+            )
+
+            continue
+
+        resumed_users.add(user_id)
 
         with ACTIVE_GENERATIONS_LOCK:
 
@@ -1565,6 +1709,28 @@ def resume_pending_jobs():
                 continue
 
             ACTIVE_GENERATIONS.add(user_id)
+
+        # حجز المهمة مجدداً في قاعدة البيانات
+        with connect_db() as conn:
+
+            claimed = conn.execute(
+                """
+                UPDATE generation_jobs
+                SET status = 'running',
+                    updated_at = NOW()
+                WHERE id = %s
+                  AND status = 'queued'
+                RETURNING id
+                """,
+                (job_id,)
+            ).fetchone()
+
+        if not claimed:
+
+            with ACTIVE_GENERATIONS_LOCK:
+                ACTIVE_GENERATIONS.discard(user_id)
+
+            continue
 
         try:
 
@@ -1578,7 +1744,7 @@ def resume_pending_jobs():
 
             log.exception(
                 "Could not send resume notice | job_id=%s",
-                job["id"]
+                job_id
             )
 
         worker = threading.Thread(
@@ -1588,17 +1754,17 @@ def resume_pending_jobs():
                 user_id,
                 "all",
                 4,
-                int(job["id"])
+                job_id
             ),
             daemon=True,
-            name=f"resume-generation-{job['id']}"
+            name=f"resume-generation-{job_id}"
         )
 
         worker.start()
 
         log.info(
             "Queued generation job resumed | job_id=%s | user_id=%s",
-            job["id"],
+            job_id,
             user_id
         )
 
